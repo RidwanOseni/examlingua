@@ -1,0 +1,90 @@
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# Opik & AI Configuration
+.env*
+.env.local
+.opik.config
+.google-api-keys
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.python-version
+venv/
+env/
+ENV/
+.env/
+Pipfile.lock
+poetry.lock
+pyproject.toml
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+examlingua.db
+
+# testing
+/coverage
+
+# next.js
+/.next/
+/out/
+/build
+
+# production artifacts
+dist/
+.next/
+*.log
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# vercel
+.vercel
+.vercel_build_output
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+# misc
+.DS_Store
+*.pem
+*.key
+*.crt
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python virtual environment
+.pytest_cache/
+.mypy_cache/
+__pycache__/
+
+# Opik specific
+.opik/
+.opik_cache/
+
+# Training data
+training_data/
+datasets/
+models/
