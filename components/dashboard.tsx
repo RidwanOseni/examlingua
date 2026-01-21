@@ -49,7 +49,7 @@ export default function Dashboard({
         <div className="flex justify-between items-start mb-8">
           <div className="animate-slide-in">
             <h1 className="text-3xl font-bold text-foreground mb-2">Hi, {userName}!</h1>
-            <p className="text-muted-foreground">Welcome back to LinguaFlow</p>
+            <p className="text-muted-foreground">Welcome back to ExamLingua</p>
           </div>
           <button onClick={onLogout} className="text-sm text-muted-foreground hover:text-foreground transition-colors">
             Logout
