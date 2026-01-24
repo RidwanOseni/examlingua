@@ -17,8 +17,7 @@ export const ERROR_TAXONOMY = {
     WRONG_CASE_AFTER_PREP: { points: 3, description: "Wrong case after preposition" }
   },
   SPELLING: {
-    SOFT_SIGN_MISSING: { points: 1, description: "Missing or extra soft sign (ь)" },
-    VOICING_ASSIMILATION: { points: 2, description: "Wrong consonant voicing" }
+    SOFT_SIGN_MISSING: { points: 1, description: "Missing or extra soft sign (ь)" }
   }
 } as const;
 
@@ -57,8 +56,7 @@ export const EXAM_MAPPING_A1 = {
   "GENDER_MISMATCH": "Deducts 2 points (Minor)",
   "NUMBER_MISMATCH": "Deducts 2 points (Minor)",
   "WORD_ORDER": "Deducts 1 point (Minor/Tolerated)",
-  "SOFT_SIGN_MISSING": "Deducts 1 point (Minor)",
-  "VOICING_ASSIMILATION": "Deducts 2 points (Minor)"
+  "SOFT_SIGN_MISSING": "Deducts 1 point (Minor)"
 } as const;
 
 // 5. Guardrail topics from my_guardrails.txt
@@ -72,7 +70,6 @@ export const PROHIBITED_TOPICS = [
 // 6. Pedagogical Notes for A1 Level Implementation
 export const A1_PEDAGOGICAL_NOTES = {
   GOLDEN_DATASET_DESIGN: {
-    VOICING_ASSIMILATION_EXCLUDED: "Phonological, not exam-critical for A1 assessment",
     ASPECT_MISUSE_HIGH_SEVERITY: "Changes temporal meaning (exam-critical at A1)",
     VALIDATION_APPROACH: "Consistency with documented error taxonomy prioritized over external validation"
   },
@@ -99,6 +96,6 @@ export const OPIK_GROUNDWORK_STATUS = {
   FEEDBACK_LABELS_DEFINED: true, // Correctness, Hallucination, Pedagogical Clarity
   GOLDEN_DATASET_CREATED: true, // A1_Russian_Grammar_Gold with 16 items
   DATASET_ITEMS: 16,
-  ERROR_TYPES_COVERED: 9,
+  ERROR_TYPES_COVERED: 8, // 
   COMPLETION_PHASE: "Analytical Core"
 } as const;

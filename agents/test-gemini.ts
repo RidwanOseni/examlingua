@@ -6,10 +6,9 @@ import { OPIK_DATASETS } from "@/lib/constants";
 import crypto from "crypto";
 
 const phase2Task = async (datasetItem: any) => {
-  // PROFESSIONAL FIX: Increased to 25s to account for 2 LLM calls per item 
-  // (Adjudication + G-Eval) under the 5 RPM free tier limit.
-  console.log(`⏳ Throttling for rate limits: "${datasetItem.input.slice(0, 20)}..."`);
-  await new Promise(resolve => setTimeout(resolve, 25000)); 
+  // FIX: Increase delay to 45s to safely accommodate 3 LLM calls per item (5 RPM limit) [30]
+  console.log(`⏳ Throttling for safety (45s): "${datasetItem.input.slice(0, 20)}..."`);
+  await new Promise(resolve => setTimeout(resolve, 45000)); 
 
   const testUserId = "gold_test_user_001";
   
@@ -48,7 +47,7 @@ async function runPhase2GoldTest() {
   }
 
   console.log(`🚀 Starting Phase 2 Gold Test on dataset: ${datasetName}...`);
-  console.log(`ℹ️ Using rate limiting: 25 seconds delay between requests`);
+  console.log(`ℹ️ Using rate limiting: 45 seconds delay between requests [30]`);
 
   // 2. Run the Experiment [15, 16]
   try {

@@ -9,11 +9,13 @@ export interface TraceMetadata {
   exam_level: "A1";
   target_grammar_concept: string;
   thread_id: string;
+  user_input?: string;
   prompt_version?: string;
   user_frustration_level?: number; // Entity 5: Learner Experience (1-5)
   user_name?: string;
   user_email?: string;
   demo_purpose?: "showcase_hybrid" | "showcase_tracing";
+  needs_immediate_review?: boolean; // Entity 7: Needs Immediate Review
 }
 
 export type ErrorTaxonomyType =

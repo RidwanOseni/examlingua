@@ -19,8 +19,7 @@ export const ERROR_SEVERITY_MAP: Record<ErrorTaxonomyType, Severity> = {
   "GENDER_MISMATCH": "LOW",      // From ruleset_config_layer.txt example
   "NUMBER_MISMATCH": "LOW",      // From ruleset_config_layer.txt example
   "WORD_ORDER": "LOW",           // Unnatural but grammatically possible
-  "SOFT_SIGN_MISSING": "LOW",    // From ruleset_config_layer.txt example
-  "VOICING_ASSIMILATION": "LOW", // Spelling error
+  "SOFT_SIGN_MISSING": "LOW"     // From ruleset_config_layer.txt example
 };
 
 export const DETECTION_TOOLS_MAPPING = {
@@ -38,7 +37,7 @@ export const DETECTION_TOOLS_MAPPING = {
   },
   spell_check: {
     checks: ["orthographic errors", "typos", "non-word errors"],
-    error_types: ["SOFT_SIGN_MISSING", "VOICING_ASSIMILATION"]
+    error_types: ["SOFT_SIGN_MISSING"]
   }
 } as const;
 

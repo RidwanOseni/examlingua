@@ -12,6 +12,9 @@ const db = new Database(ENV.DATABASE_URL);
  * 4. Human-in-the-Loop Review Queue
  * 5. G-Eval Metrics Tracking (Phase 4 reporting)
  * 6. Prompt Version Management
+ * 7. Daily Focus Table (Phase 3.1: Adaptive Practice)
+ * 8. Session Logs Table (Observability)
+ * 9. Guardrail Violations Table (Phase 3.2: Pedagogical Guardrails)
  */
 export function initDB() {
   // 1. User Profile Table (Phase 1: Personalization)
@@ -71,6 +74,7 @@ export function initDB() {
       id TEXT PRIMARY KEY,
       trace_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
+      error_history_id TEXT,
       sentence TEXT NOT NULL,
       ai_output TEXT NOT NULL, -- Full GrammarAnalysisOutput JSON
       confidence REAL NOT NULL,
@@ -80,7 +84,8 @@ export function initDB() {
       reviewed_by TEXT,
       reviewed_at TEXT,
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(error_history_id) REFERENCES error_history(id) ON DELETE SET NULL
     )
   `).run();
 
@@ -155,7 +160,22 @@ export function initDB() {
     )
   `).run();
 
-  // 9. Performance Optimization Indexes
+  // 9. Guardrail Violations Table (Phase 3.2: Pedagogical Guardrails)
+  db.prepare(`
+    CREATE TABLE IF NOT EXISTS guardrail_violations (
+      id TEXT PRIMARY KEY,
+      trace_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      violation_type TEXT NOT NULL, -- pedagogical_scope, hallucinated_rule, etc.
+      severity TEXT NOT NULL,       -- warning, blocked
+      content_snippet TEXT,
+      reason TEXT NOT NULL,
+      timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `).run();
+
+  // 10. Performance Optimization Indexes
   db.prepare(`
     CREATE INDEX IF NOT EXISTS idx_error_history_user_date
     ON error_history(user_id, timestamp DESC)
@@ -196,7 +216,12 @@ export function initDB() {
     ON prompt_versions(prompt_name, is_active, version DESC)
   `).run();
 
-  console.log("✅ Database schema initialized with all competition tables");
+  // 11. Guardrail Violations Index
+  db.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_guardrail_trace ON guardrail_violations(trace_id)
+  `).run();
+
+  console.log("✅ Database schema initialized with all competition tables including guardrail_violations");
 }
 
 // Execute the initialization

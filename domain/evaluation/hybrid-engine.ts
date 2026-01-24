@@ -11,6 +11,25 @@ import {
 import { determineSeverity } from "./severity-logic";
 import { ERROR_TAXONOMY } from "@/lib/constants";
 
+// Define the new parse structure from Python
+interface WordParse {
+  normal_form: string;
+  pos: string | null;
+  gender: string | null;
+  number: string | null;
+  case: string | null;
+  animacy: string | null;
+  aspect: string | null;
+  tense: string | null;
+  person: string | null;
+  score: number;
+}
+
+interface EnhancedMorphAnalysis {
+  word: string;
+  parses: WordParse[];
+}
+
 /**
  * Find Python executable path (Windows-specific with virtual environment support)
  */
@@ -42,7 +61,7 @@ console.log(`Using Python executable: ${PYTHON_EXECUTABLE}`);
  */
 export const analyzeMorphology = track({
   name: "morphological_analysis"
-}, async (sentence: string): Promise<MorphologicalAnalysis[]> => {
+}, async (sentence: string): Promise<EnhancedMorphAnalysis[]> => {
   try {
     const output = execSync(
       `${PYTHON_EXECUTABLE} "${path.join(process.cwd(), 'agents', 'morph_analyzer.py')}" "${sentence.replace(/"/g, '\\"')}"`,
@@ -51,7 +70,7 @@ export const analyzeMorphology = track({
 
     const result = JSON.parse(output);
     if (result.status === "error") throw new Error(`Pymorphy3 analysis failed: ${result.error}`);
-    return result.analysis;
+    return result.analysis as EnhancedMorphAnalysis[];
   } catch (error) {
     console.error("❌ Pymorphy3 analysis failed:", error);
     return [];
@@ -59,11 +78,23 @@ export const analyzeMorphology = track({
 });
 
 /**
- * Step 2.2: Rule-based error detection
+ * Helper: Get the best parse from multiple possibilities
+ */
+function getBestParse(parses: WordParse[]): WordParse | null {
+  if (!parses || parses.length === 0) return null;
+  
+  // Return parse with highest score
+  return parses.reduce((best, current) => 
+    current.score > (best?.score || 0) ? current : best
+  );
+}
+
+/**
+ * Step 2.2: Rule-based error detection with aspect and homonymy fixes
  */
 export const detectGrammarErrors = track({
   name: "rule_based_detection"
-}, async (analysis: MorphologicalAnalysis[], sentence: string): Promise<Pymorphy3Detection[]> => {
+}, async (analysis: EnhancedMorphAnalysis[], sentence: string): Promise<Pymorphy3Detection[]> => {
   const detections: Pymorphy3Detection[] = [];
   const toolsUsed = new Set<string>();
 
@@ -75,73 +106,114 @@ export const detectGrammarErrors = track({
     "о": "loct"
   };
 
-  for (let i = 0; i < analysis.length - 1; i++) {
-    const current = analysis[i];
-    const next = analysis[i + 1];
-
-    if (current.pos === "PREP" && PREP_GOVERNMENT[current.word.toLowerCase()]) {
-      toolsUsed.add("preposition_government");
-      const requiredCase = PREP_GOVERNMENT[current.word.toLowerCase()];
-      if (next.case && next.case !== requiredCase) {
-        detections.push({
-          type: "WRONG_CASE_AFTER_PREP",
-          word: `${current.word} ${next.word}`,
-          expected: `Case: ${requiredCase}`,
-          actual: `Case: ${next.case}`,
-          position: i,
-          confidence: 0.98
-        });
-      }
+  for (let i = 0; i < analysis.length; i++) {
+    const currentWord = analysis[i].word;
+    const currentParses = analysis[i].parses;
+    
+    // FIX: Homonymy handling - get best parse [12]
+    const primaryParse = getBestParse(currentParses);
+    if (!primaryParse) continue;
+    
+    // FIX: Morphological Homonymy detection [12]
+    if (currentParses.length > 1 && currentParses[0].score < 0.5) {
+      console.log(`⚠️ Ambiguity detected for: ${currentWord} (score: ${currentParses[0].score})`);
+      // Low confidence parse - we'll let LLM handle this
     }
 
-    if (current.pos === "ADJF" && next.pos === "NOUN") {
-      toolsUsed.add("morphology");
+    // FIX: Aspectual Blind Spot detection [13]
+    // If a verb is used with past time marker, check aspect [14, 15]
+    if (primaryParse.pos === "VERB") {
+      const timeMarkers = ["вчера", "уже", "сегодня утром", "только что"];
+      const hasPastMarker = timeMarkers.some(marker => 
+        sentence.toLowerCase().includes(marker.toLowerCase())
+      );
       
-      if (current.gender && next.gender && current.gender !== next.gender) {
+      if (hasPastMarker && primaryParse.aspect === "impf") {
+        toolsUsed.add("aspect_detection");
         detections.push({
-          type: "GENDER_MISMATCH",
-          word: `${current.word} ${next.word}`,
-          expected: `Noun gender: ${next.gender}`,
-          actual: `Adjective gender: ${current.gender}`,
-          position: i,
-          confidence: 0.95
-        });
-      }
-      
-      if (current.case && next.case && current.case !== next.case) {
-        detections.push({
-          type: "CASE_MISMATCH",
-          word: `${current.word} ${next.word}`,
-          expected: `Noun case: ${next.case}`,
-          actual: `Adjective case: ${current.case}`,
-          position: i,
-          confidence: 0.95
-        });
-      }
-      
-      if (current.number && next.number && current.number !== next.number) {
-        detections.push({
-          type: "NUMBER_MISMATCH",
-          word: `${current.word} ${next.word}`,
-          expected: `Noun number: ${next.number}`,
-          actual: `Adjective number: ${current.number}`,
-          position: i,
-          confidence: 0.95
-        });
-      }
-    }
-
-    if (current.pos === "VERB") {
-      toolsUsed.add("morphology");
-      if (current.person && !["1per", "2per", "3per"].includes(current.person)) {
-        detections.push({
-          type: "VERB_CONJUGATION",
-          word: current.word,
-          expected: "Proper verb person (1st, 2nd, 3rd)",
-          actual: `Verb person: ${current.person}`,
+          type: "ASPECT_MISUSE",
+          word: currentWord,
+          expected: "Perfective aspect (completed action)",
+          actual: "Imperfective aspect",
           position: i,
           confidence: 0.85
         });
+      }
+      
+      // Verb conjugation detection
+      toolsUsed.add("morphology");
+      if (primaryParse.person && !["1per", "2per", "3per"].includes(primaryParse.person)) {
+        detections.push({
+          type: "VERB_CONJUGATION",
+          word: currentWord,
+          expected: "Proper verb person (1st, 2nd, 3rd)",
+          actual: `Verb person: ${primaryParse.person}`,
+          position: i,
+          confidence: 0.85
+        });
+      }
+    }
+
+    // Check next word for agreement if exists
+    if (i < analysis.length - 1) {
+      const nextWord = analysis[i + 1].word;
+      const nextParses = analysis[i + 1].parses;
+      const nextPrimaryParse = getBestParse(nextParses);
+      
+      if (!nextPrimaryParse) continue;
+
+      // Preposition case agreement
+      if (primaryParse.pos === "PREP" && PREP_GOVERNMENT[currentWord.toLowerCase()]) {
+        toolsUsed.add("preposition_government");
+        const requiredCase = PREP_GOVERNMENT[currentWord.toLowerCase()];
+        if (nextPrimaryParse.case && nextPrimaryParse.case !== requiredCase) {
+          detections.push({
+            type: "WRONG_CASE_AFTER_PREP",
+            word: `${currentWord} ${nextWord}`,
+            expected: `Case: ${requiredCase}`,
+            actual: `Case: ${nextPrimaryParse.case}`,
+            position: i,
+            confidence: 0.98
+          });
+        }
+      }
+
+      // Adjective-noun agreement
+      if (primaryParse.pos === "ADJF" && nextPrimaryParse.pos === "NOUN") {
+        toolsUsed.add("morphology");
+        
+        if (primaryParse.gender && nextPrimaryParse.gender && primaryParse.gender !== nextPrimaryParse.gender) {
+          detections.push({
+            type: "GENDER_MISMATCH",
+            word: `${currentWord} ${nextWord}`,
+            expected: `Noun gender: ${nextPrimaryParse.gender}`,
+            actual: `Adjective gender: ${primaryParse.gender}`,
+            position: i,
+            confidence: 0.95
+          });
+        }
+        
+        if (primaryParse.case && nextPrimaryParse.case && primaryParse.case !== nextPrimaryParse.case) {
+          detections.push({
+            type: "CASE_MISMATCH",
+            word: `${currentWord} ${nextWord}`,
+            expected: `Noun case: ${nextPrimaryParse.case}`,
+            actual: `Adjective case: ${primaryParse.case}`,
+            position: i,
+            confidence: 0.95
+          });
+        }
+        
+        if (primaryParse.number && nextPrimaryParse.number && primaryParse.number !== nextPrimaryParse.number) {
+          detections.push({
+            type: "NUMBER_MISMATCH",
+            word: `${currentWord} ${nextWord}`,
+            expected: `Noun number: ${nextPrimaryParse.number}`,
+            actual: `Adjective number: ${primaryParse.number}`,
+            position: i,
+            confidence: 0.95
+          });
+        }
       }
     }
   }

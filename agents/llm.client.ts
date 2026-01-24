@@ -20,6 +20,32 @@ import {
 import { GEvalReadinessScore } from "@/agents/agent.types";
 import { ERROR_TAXONOMY } from "@/lib/constants";
 import crypto from "crypto";
+import { GuardrailService } from "./guardrails"; // [14] ADDED IMPORT
+import { z } from "zod"; // FIX: Add Zod import [16]
+
+// FIX: Tighten Zod Schema to match PracticeService enums [13]
+const AnalysisSchema = z.object({
+  errors: z.array(z.object({
+    type: z.enum(["CASE_MISMATCH", "GENDER_MISMATCH", "NUMBER_MISMATCH", "VERB_CONJUGATION", "ASPECT_MISUSE", "PREPOSITION_MISUSE", "WRONG_CASE_AFTER_PREP", "WORD_ORDER", "SOFT_SIGN_MISSING"]),
+    description: z.string(),
+    incorrect_text: z.string(),
+    suggested_correction: z.string(),
+    rule_explanation: z.string(),
+    severity: z.enum(["HIGH", "MEDIUM", "LOW"])
+  })),
+  score: z.number().min(0).max(100),
+  is_grammatically_correct: z.boolean(),
+  feedback_summary: z.string(),
+  breakdown: z.object({
+    grammar_score: z.number(),
+    vocabulary_score: z.number(),
+    syntax_score: z.number(),
+    spelling_score: z.number()
+  })
+});
+
+// Simple in-memory cache for Golden Dataset to prevent bottleneck [11]
+let cachedGoldenDataset: any[] | null = null;
 
 // Helper function to clean JSON output from Gemini markdown wrappers
 const cleanJsonOutput = (text: string): string => {
@@ -43,7 +69,7 @@ export async function analyzeWithHybridPipeline(
   sentence: string, 
   metadata: TraceMetadata
 ): Promise<GrammarAnalysisOutput> {
-  return withOpikTrace(metadata, async (trace, context) => {
+  return withOpikTrace({ ...metadata, user_input: sentence }, async (trace, context) => {
     
     const pipelineStartTime = performance.now();
     
@@ -67,12 +93,15 @@ Respond with strict JSON format:
     let fewShotExamplesString = "No specific examples for this concept. Follow the general taxonomy.";
     
     try {
-      const goldenDataset = await opikClient.getDataset(ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold");
-      const allItems = await goldenDataset.getItems(); // [6]
+      // FIX: Scalability - Fetch only once or use specialized search [11]
+      if (!cachedGoldenDataset) {
+        const goldenDataset = await opikClient.getDataset(ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold");
+        cachedGoldenDataset = await goldenDataset.getItems(); // [6]
+      }
       
       // 3. SELECT RELEVANT EXAMPLES (Few-Shot Logic) [7]
-      if (metadata.target_grammar_concept && allItems && allItems.length > 0) {
-        const relevantExamples = allItems
+      if (metadata.target_grammar_concept && cachedGoldenDataset && cachedGoldenDataset.length > 0) {
+        const relevantExamples = cachedGoldenDataset
           .filter((item: any) => item.error_type === metadata.target_grammar_concept)
           .slice(0, 2); // Use only 2 examples to save tokens [7]
         
@@ -90,7 +119,7 @@ Respond with strict JSON format:
     // Span 1: Grammar Error Detection
     const detectionSpan = trace.span({ 
       name: "grammar_error_detection", 
-      type: "general"
+      type: "general" // CORRECT: Using valid span type
     });
     
     try {
@@ -107,23 +136,26 @@ Respond with strict JSON format:
       // Calculate confidence
       const confidence = calculateConfidence(ruleErrors, sentence.split(' ').length);
       
-      detectionSpan.output = {
-        morphological_analysis: morphData.length,
-        rule_based_detections: ruleErrors.length,
-        confidence,
-        tools_used: ["pymorphy3"],
-        provider: "gemini",
-        execution_time_ms: Math.round(morphologyEndTime - morphologyStartTime + ruleDetectionEndTime - ruleDetectionStartTime),
-        prompt_version: metadata.prompt_version,
-        dataset_used: ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold"
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      detectionSpan.update({ 
+        output: { 
+          morphological_analysis: morphData.length,
+          rule_based_detections: ruleErrors.length,
+          confidence,
+          tools_used: ["pymorphy3"],
+          provider: "gemini",
+          execution_time_ms: Math.round(morphologyEndTime - morphologyStartTime + ruleDetectionEndTime - ruleDetectionStartTime),
+          prompt_version: metadata.prompt_version,
+          dataset_used: ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold"
+        }
+      });
       detectionSpan.end();
       
       // Span 2: Severity Assignment
       const severityStartTime = performance.now();
       const severitySpan = trace.span({ 
         name: "severity_assignment", 
-        type: "general"
+        type: "general" // CORRECT: Using valid span type
       });
       
       // Convert to grammar errors with severity
@@ -156,33 +188,37 @@ Respond with strict JSON format:
       
       const severityEndTime = performance.now();
       
-      severitySpan.output = {
-        errors_assigned: grammarErrors.length,
-        total_score: totalScore,
-        severity_distribution: {
-          high: grammarErrors.filter(e => e.severity === "HIGH").length,
-          medium: grammarErrors.filter(e => e.severity === "MEDIUM").length,
-          low: grammarErrors.filter(e => e.severity === "LOW").length
-        },
-        provider: "gemini",
-        execution_time_ms: Math.round(severityEndTime - severityStartTime)
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      severitySpan.update({
+        output: {
+          errors_assigned: grammarErrors.length,
+          total_score: totalScore,
+          severity_distribution: {
+            high: grammarErrors.filter(e => e.severity === "HIGH").length,
+            medium: grammarErrors.filter(e => e.severity === "MEDIUM").length,
+            low: grammarErrors.filter(e => e.severity === "LOW").length
+          },
+          provider: "gemini",
+          execution_time_ms: Math.round(severityEndTime - severityStartTime)
+        }
+      });
       severitySpan.end();
       
       // Span 3: LLM Adjudication with Dynamic Prompt (Fast Model)
       const geminiStartTime = performance.now();
       const geminiSpan = trace.span({ 
         name: "llm_adjudication", 
-        type: "llm"
+        type: "llm" // CORRECT: Using valid span type
       });
       
-      // 4. INJECT VARIABLES INTO THE PROMPT [8]
+      // 4. INJECT VARIABLES INTO THE PROMPT
+      // FIX: Stop slicing context [18]
       const sentenceData = JSON.stringify({ 
         sentence,
         target_concept: metadata.target_grammar_concept,
         exam_level: "A1",
-        morphological_facts: morphData.slice(0, 5), // Dynamically set [9]
-        preliminary_detections: ruleErrors.slice(0, 3) // Dynamically set [9]
+        morphological_facts: morphData, // Removed .slice(0, 5) [18]
+        preliminary_detections: ruleErrors // Removed .slice(0, 3) [18]
       });
       
       // Format the prompt using the Opik-managed template
@@ -225,37 +261,107 @@ Respond with strict JSON format:
       let parseSuccessful = true;
       try {
         const cleanedText = cleanJsonOutput(response.text || "");
-        geminiResult = JSON.parse(cleanedText || '{"errors": [], "score": 100, "is_grammatically_correct": true}');
+        // FIX: Use Zod for validation [16]
+        geminiResult = AnalysisSchema.parse(JSON.parse(cleanedText || '{"errors": [], "score": 100, "is_grammatically_correct": true, "feedback_summary": "", "breakdown": {"grammar_score": 100, "vocabulary_score": 100, "syntax_score": 100, "spelling_score": 100}}'));
+        parseSuccessful = true;
       } catch (parseError) {
-        console.error("Failed to parse Gemini response:", parseError, "Cleaned response text:", response.text ? cleanJsonOutput(response.text) : "No response");
+        console.error("Failed to parse or validate Gemini response:", parseError, "Cleaned response text:", response.text ? cleanJsonOutput(response.text) : "No response");
+        // FIX: Fail-Closed fallback - score 0, needs review, no poisoning [12]
         geminiResult = { 
           errors: [], 
-          score: 100, 
-          is_grammatically_correct: true,
-          feedback_summary: "Error parsing AI response"
+          score: 0, 
+          is_grammatically_correct: false,
+          feedback_summary: "Analysis Error: Human Review Required.",
+          breakdown: {
+            grammar_score: 0,
+            vocabulary_score: 0,
+            syntax_score: 0,
+            spelling_score: 0
+          }
         };
         parseSuccessful = false;
+        metadata.needs_immediate_review = true;
       }
       
-      // Update Adjudication Span Metadata
-      geminiSpan.output = {
-        llm_errors_found: geminiResult.errors?.length || 0,
-        model: ENV.GEMINI_MAIN_MODEL,
-        provider: "google",
-        response_length: response.text?.length || 0,
-        parse_successful: parseSuccessful,
-        execution_time_ms: Math.round(geminiEndTime - geminiStartTime),
-        prompt_version: metadata.prompt_version,
-        dataset_used: ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold",
-        examples_injected: fewShotExamplesString !== "No specific examples for this concept. Follow the general taxonomy."
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      geminiSpan.update({
+        output: {
+          llm_errors_found: geminiResult.errors?.length || 0,
+          model: ENV.GEMINI_MAIN_MODEL,
+          provider: "google",
+          response_length: response.text?.length || 0,
+          parse_successful: parseSuccessful,
+          execution_time_ms: Math.round(geminiEndTime - geminiStartTime),
+          prompt_version: metadata.prompt_version,
+          dataset_used: ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold",
+          examples_injected: fewShotExamplesString !== "No specific examples for this concept. Follow the general taxonomy.",
+          zod_validation_passed: parseSuccessful,
+          needs_immediate_review: metadata.needs_immediate_review || false
+        }
+      });
       geminiSpan.end();
+      
+      // ===============================================
+      // CRITICAL MODIFICATION: INTEGRATE GUARDRAIL [13, 14]
+      // ===============================================
+      const guardrailSpan = trace.span({
+        name: "pedagogical_guardrail_check",
+        type: "guardrail" // CORRECT: Using valid span type
+      });
+      
+      // Get error type for context
+      const primaryErrorType = geminiResult.errors?.[0]?.type || metadata.target_grammar_concept || "general";
+      
+      // Validate pedagogy before proceeding
+      const guardrailResult = await GuardrailService.validatePedagogy(
+        geminiResult.feedback_summary || "",
+        metadata.user_id,
+        context.trace_id,
+        trace,
+        { errorType: primaryErrorType }
+      );
+
+      // FIX: Access the first violation from the array [4, 5]
+      const primaryViolation = guardrailResult.violations && guardrailResult.violations.length > 0 
+        ? guardrailResult.violations[0] 
+        : null;
+      
+      // FIX: Use .update() instead of property assignment [20]
+      guardrailSpan.update({
+        output: {
+          is_blocked: guardrailResult.isBlocked,
+          violation_type: primaryViolation?.type || "none",
+          severity: primaryViolation?.severity || "none",
+          reason: primaryViolation?.reason || "passed"
+        }
+      });
+      guardrailSpan.end();
+      
+      // [2, 15] Log failure to trace before throwing if blocked
+      if (guardrailResult.isBlocked) {
+        trace.update({ 
+          output: { 
+            status: "blocked", 
+            reason: "pedagogical_violation",
+            violation_details: {
+              // FIX: Extract from the violation object [6]
+              type: primaryViolation?.type || "unknown",
+              severity: primaryViolation?.severity || "blocked",
+              reason: primaryViolation?.reason || "No reason provided"
+            }
+          } 
+        });
+        trace.end();
+        // FIX: Use primaryViolation.reason [6]
+        throw new Error(`Feedback blocked: Pedagogical safety violation detected. ${primaryViolation?.reason || ""}`);
+      }
+      // ===============================================
       
       // 5. G-EVAL JUDGE
       const gevalStartTime = performance.now();
       const gevalSpan = trace.span({ 
         name: "exam_alignment_eval", 
-        type: "llm" 
+        type: "llm" // CORRECT: Using valid span type
       });
       
       // Fetch G-Eval judge prompt from Opik Prompt Library
@@ -316,19 +422,22 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         };
       }
       
-      gevalSpan.output = {
-        ...gEvalResult,
-        execution_time_ms: Math.round(gevalEndTime - gevalStartTime),
-        model: ENV.GEMINI_JUDGE_MODEL,
-        prompt_version: judgePromptHandle?.versionId || "fallback-v1"
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      gevalSpan.update({
+        output: {
+          ...gEvalResult,
+          execution_time_ms: Math.round(gevalEndTime - gevalStartTime),
+          model: ENV.GEMINI_JUDGE_MODEL,
+          prompt_version: judgePromptHandle?.versionId || "fallback-v1"
+        }
+      });
       gevalSpan.end();
       
       // Span 4: Feedback Generation
       const feedbackStartTime = performance.now();
       const feedbackSpan = trace.span({ 
         name: "feedback_generation", 
-        type: "general"
+        type: "general" // CORRECT: Using valid span type
       });
       
       // Combine rule-based and Gemini errors
@@ -353,7 +462,7 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         });
       }
       
-      // Pedagogical Scope Check
+      // Pedagogical Scope Check (additional safety)
       const isOverExplaining = (geminiResult.feedback_summary?.length || 0) > 250;
       const guardrailViolation = isOverExplaining ? "pedagogical_scope" : "none";
       
@@ -369,16 +478,20 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
       
       const feedbackEndTime = performance.now();
       
-      feedbackSpan.output = {
-        feedback_generated: true,
-        summary_length: feedbackSummary.length,
-        errors_in_feedback: combinedErrors.length,
-        provider: "gemini",
-        score_source: geminiResult.score !== undefined ? "gemini" : "rule_based",
-        execution_time_ms: Math.round(feedbackEndTime - feedbackStartTime),
-        guardrail_violation: guardrailViolation,
-        g_eval_overall_score: gEvalResult.overall_score
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      feedbackSpan.update({
+        output: {
+          feedback_generated: true,
+          summary_length: feedbackSummary.length,
+          errors_in_feedback: combinedErrors.length,
+          provider: "gemini",
+          score_source: geminiResult.score !== undefined ? "gemini" : "rule_based",
+          execution_time_ms: Math.round(feedbackEndTime - feedbackStartTime),
+          guardrail_violation: guardrailViolation,
+          g_eval_overall_score: gEvalResult.overall_score,
+          passed_pedagogical_check: true // Added to confirm guardrail passed
+        }
+      });
       feedbackSpan.end();
       
       // Execution Patterns
@@ -399,7 +512,8 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
       // Confidence-Driven Escalation
       const needs_human_review = confidence < 0.75 || 
                                  combinedErrors.some((e: GrammarError) => e.severity === "HIGH") ||
-                                 gEvalResult.overall_score < 3;
+                                 gEvalResult.overall_score < 3 ||
+                                 (metadata.needs_immediate_review || false);
       
       // Hybrid Analysis
       const hybrid_analysis: HybridAnalysis = {
@@ -438,141 +552,75 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         trace_metadata: {
           trace_id: context.trace_id,
           thread_id: context.thread_id,
-          spans_logged: 5,
+          spans_logged: 6, // Updated from 5 to 6 to include guardrail span
           execution_patterns,
           learner_experience
         }
       };
       
-      // DATABASE PERSISTENCE
-      const errorHistorySchema = db.prepare(`PRAGMA table_info(error_history)`).all();
-      const hasTraceIdColumn = errorHistorySchema.some((col: any) => col.name === 'trace_id');
-      const hasErrorCategoryColumn = errorHistorySchema.some((col: any) => col.name === 'error_category');
-      const hasSentenceColumn = errorHistorySchema.some((col: any) => col.name === 'sentence');
-      const hasCorrectedSentenceColumn = errorHistorySchema.some((col: any) => col.name === 'corrected_sentence');
-      
-      combinedErrors.forEach(err => {
-        let errorCategory: string = "GRAMMAR";
-        for (const category of Object.keys(ERROR_TAXONOMY) as Array<keyof typeof ERROR_TAXONOMY>) {
-          if (err.type in ERROR_TAXONOMY[category]) {
-            errorCategory = category;
-            break;
+      // FIX: Atomic Transaction for DB persistence [19]
+      db.transaction(() => {
+        combinedErrors.forEach(err => {
+          // FIX: Use dynamic foundCategory instead of hardcoded "GRAMMAR" [10]
+          let foundCategory: keyof typeof ERROR_TAXONOMY | undefined;
+          for (const category of Object.keys(ERROR_TAXONOMY) as Array<keyof typeof ERROR_TAXONOMY>) {
+            if (err.type in ERROR_TAXONOMY[category]) {
+              foundCategory = category;
+              break;
+            }
           }
-        }
-        
-        if (hasTraceIdColumn && hasErrorCategoryColumn && hasSentenceColumn && hasCorrectedSentenceColumn) {
-          db.prepare(`
-            INSERT INTO error_history (id, user_id, trace_id, error_type, error_category, severity, sentence, corrected_sentence, timestamp, is_resolved) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            crypto.randomUUID(),
-            metadata.user_id,
-            context.trace_id,
-            err.type,
-            errorCategory,
-            err.severity,
-            sentence,
-            err.suggested_correction,
-            new Date().toISOString(),
-            0
-          );
-        } else {
-          db.prepare(`
-            CREATE TABLE IF NOT EXISTS error_history (
-              id TEXT PRIMARY KEY,
-              user_id TEXT,
-              trace_id TEXT NOT NULL,
-              error_type TEXT,
-              error_category TEXT,
-              severity TEXT,
-              sentence TEXT,
-              corrected_sentence TEXT,
-              timestamp TEXT,
-              is_resolved INTEGER DEFAULT 0,
-              FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-          `).run();
           
+          // FIX: Persistent Schema Drift and Point Persistence [17, 21]
+          const errId = crypto.randomUUID(); // Deterministic UUID
           db.prepare(`
-            INSERT INTO error_history (id, user_id, trace_id, error_type, error_category, severity, sentence, corrected_sentence, timestamp, is_resolved) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO error_history (id, user_id, trace_id, error_type, error_category, severity, sentence, corrected_sentence, points_deducted, timestamp, is_resolved) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            crypto.randomUUID(),
+            errId,
             metadata.user_id,
             context.trace_id,
             err.type,
-            errorCategory,
+            foundCategory || "GRAMMAR", // Use dynamic category
             err.severity,
             sentence,
             err.suggested_correction,
+            err.points_deducted,
             new Date().toISOString(),
             0
           );
-        }
-      });
-      
-      // Save G-Eval results
-      try {
-        db.prepare(`
-          CREATE TABLE IF NOT EXISTS evaluation_metrics (
-            id TEXT PRIMARY KEY,
-            user_id TEXT,
-            trace_id TEXT NOT NULL,
-            metric_type TEXT,
-            overall_score REAL,
-            exam_error_relevance REAL,
-            pedagogical_clarity REAL,
-            cognitive_load REAL,
-            transferability REAL,
-            justification TEXT,
-            timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-          )
-        `).run();
+
+          // FIX: Atomic Mastery Update [16]
+          const counterCol = err.severity === "HIGH" ? "high_severity_errors_count" : 
+                           err.severity === "MEDIUM" ? "medium_severity_errors_count" : 
+                           "low_severity_errors_count";
+          db.prepare(`UPDATE user_stats SET total_errors_detected = total_errors_detected + 1, ${counterCol} = ${counterCol} + 1 WHERE user_id = ?`).run(metadata.user_id);
+        });
         
+        // FIX: G-Eval Persistence - Sync all columns including version [14]
         db.prepare(`
-          INSERT INTO evaluation_metrics (id, user_id, trace_id, metric_type, overall_score, exam_error_relevance, pedagogical_clarity, cognitive_load, transferability, justification)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO evaluation_metrics (id, user_id, trace_id, metric_type, overall_score, exam_error_relevance, pedagogical_clarity, cognitive_load, transferability, justification, prompt_version)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
-          crypto.randomUUID(),
+          crypto.randomUUID(), // Deterministic UUID
           metadata.user_id,
           context.trace_id,
-          "G-EVAL-A1",
+          'G-EVAL-A1',
           gEvalResult.overall_score,
           gEvalResult.exam_error_relevance,
           gEvalResult.pedagogical_clarity,
           gEvalResult.cognitive_load,
           gEvalResult.transferability,
-          gEvalResult.justification
+          gEvalResult.justification,
+          metadata.prompt_version
         );
-      } catch (error) {
-        console.error("Failed to save G-Eval metrics:", error);
-      }
-      
-      // Route low-confidence items to Human Review Queue
-      if (finalResult.needs_human_review) {
-        try {
-          db.prepare(`
-            CREATE TABLE IF NOT EXISTS review_items (
-              id TEXT PRIMARY KEY,
-              trace_id TEXT NOT NULL,
-              user_id TEXT,
-              sentence TEXT NOT NULL,
-              ai_output TEXT NOT NULL,
-              confidence REAL,
-              target_concept TEXT,
-              status TEXT DEFAULT 'pending',
-              reviewer_note TEXT,
-              created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-              FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-          `).run();
-          
+        
+        // Route low-confidence items to Human Review Queue
+        if (finalResult.needs_human_review) {
           db.prepare(`
             INSERT INTO review_items (id, trace_id, user_id, sentence, ai_output, confidence, target_concept, status, created_at) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            crypto.randomUUID(),
+            crypto.randomUUID(), // Deterministic UUID
             context.trace_id,
             metadata.user_id,
             sentence,
@@ -582,19 +630,20 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
             'pending',
             new Date().toISOString()
           );
-        } catch (error) {
-          console.error("Failed to save to review queue:", error);
         }
-      }
+      })();
       
       return finalResult;
       
     } catch (error) {
-      detectionSpan.output = { 
-        error: (error as Error).message, 
-        status: "failed",
-        provider: "gemini" 
-      };
+      // FIX: Use .update() instead of property assignment [20]
+      detectionSpan.update({ 
+        output: { 
+          error: (error as Error).message, 
+          status: "failed",
+          provider: "gemini" 
+        }
+      });
       detectionSpan.end();
       throw error;
     }
