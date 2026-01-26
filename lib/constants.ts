@@ -99,3 +99,72 @@ export const OPIK_GROUNDWORK_STATUS = {
   ERROR_TYPES_COVERED: 8, // 
   COMPLETION_PHASE: "Analytical Core"
 } as const;
+
+// 9. Proficiency Tiers for Severity-Based Progression (Phase 4.3)
+export const PROFICIENCY_TIERS = {
+  A1_BRONZE: { 
+    id: "A1_BRONZE" as const,
+    name: "A1 Bronze", 
+    requirement: "Baseline establishing",
+    icon: "🥉",
+    description: "Foundational grammar accuracy"
+  },
+  A1_SILVER: { 
+    id: "A1_SILVER" as const,
+    name: "A1 Silver", 
+    requirement: "High-severity errors reduced by 30%",
+    icon: "🥈",
+    description: "Consistent error reduction"
+  },
+  A1_GOLD: { 
+    id: "A1_GOLD" as const,
+    name: "A1 Gold (Certified)", 
+    requirement: "High-severity errors < 5% frequency & 80% readiness score",
+    icon: "🥇",
+    description: "Exam-ready proficiency"
+  }
+} as const;
+
+// 10. Progression Thresholds (Phase 4.3)
+export const PROGRESSION_THRESHOLDS = {
+  SEVERITY_REDUCTION_TARGET: 0.30, // 30% reduction needed for Silver
+  MIN_SESSIONS_FOR_EVAL: 5, // Evaluation window
+  READINESS_FOR_GOLD: 80, // Minimum readiness score for Gold tier
+  MAX_HIGH_SEVERITY_FOR_GOLD: 0.05 // <5% high severity error frequency
+} as const;
+
+// 11. Exam Simulation Constants (Phase 4.2)
+export const EXAM_SIMULATION = {
+  PASSING_THRESHOLD: 60, // 60% A1 standard
+  HIGH_SEVERITY_PENALTY: 5, // Each high-severity error reduces score by 5%
+  SIMULATION_DURATION_MINUTES: 5,
+  FEEDBACK_DELAY_MESSAGE: "Response logged. Final grade will be shown after all items are submitted."
+} as const;
+
+// 12. G-Eval Weighting (Phase 4.1)
+export const GEVAL_WEIGHTING = {
+  EXAM_ERROR_RELEVANCE: 0.4, // 40%
+  COGNITIVE_LOAD: 0.4, // 40%
+  PEDAGOGICAL_CLARITY: 0.1, // 10%
+  TRANSFERABILITY: 0.1 // 10%
+} as const;
+
+// 13. Readiness Report Constants (Phase 4.4)
+export const READINESS_REPORT = {
+  DATA_WINDOW_DAYS: 30,
+  MAX_BLOCKERS_DISPLAYED: 3,
+  IMPACT_MULTIPLIERS: {
+    HIGH: 3,
+    MEDIUM: 2,
+    LOW: 1
+  }
+} as const;
+
+// 14. Phase 4 Completion Status
+export const PHASE_4_STATUS = {
+  GEVAL_DELTA_IMPLEMENTED: true,
+  EXAM_SIMULATION_CREATED: true,
+  TIER_PROGRESSION_LOGIC: true,
+  READINESS_REPORT_API: true,
+  COMPLETION_PHASE: "Gamified Simulation & High-Stakes Metrics"
+} as const;

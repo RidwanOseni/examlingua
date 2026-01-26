@@ -17,6 +17,9 @@ import { PRACTICE_GENERATOR_PROMPT } from "../../agents/prompts/practice-generat
 // FIX: Import GuardrailService from the correct path [16]
 import { GuardrailService } from "@/agents/guardrails";
 
+// IMPORT PHASE 4 CONSTANTS
+import { PROFICIENCY_TIERS, PROGRESSION_THRESHOLDS, EXAM_SIMULATION } from "@/lib/constants";
+
 // ZOD SCHEMAS
 const DailyFocusSchema = z.object({
   today_focus: z.string().min(5).max(200),
@@ -564,6 +567,219 @@ export class PracticeService {
       });
       orchestratorTrace.end();
       throw error;
+    }
+  }
+
+  /**
+   * Phase 4.2: Aggregates scores across a simulation session.
+   * Returns high-stakes Pass/Fail based on 60% A1 threshold.
+   */
+  async calculateExamGrade(
+    userId: string,
+    sessionItems: Array<{ performance_score?: number; error_type?: string; severity?: string }>
+  ): Promise<{
+    raw_score: number;
+    readiness_percentage: number;
+    status: "PASS" | "FAIL";
+    examiner_note: string;
+    trace_id: string;
+  }> {
+    const traceId = this.generateTraceId("exam_grade");
+    const trace = opikClient.trace({
+      id: traceId,
+      name: `exam_grade_calculation_${userId}`,
+      input: { userId, session_items_count: sessionItems.length },
+      threadId: `exam_${userId}`
+    });
+
+    try {
+      const gradingSpan = trace.span({ name: "grade_calculation", type: "general" });
+
+      // 1. Calculate basic raw score [1]
+      const totalPossiblePoints = sessionItems.length * 100;
+      const earnedPoints = sessionItems.reduce((sum, item) => sum + (item.performance_score || 0), 0);
+      const rawPercentage = Math.round((earnedPoints / totalPossiblePoints) * 100);
+
+      // 2. Apply Severity-Weighted Penalties (-5% per High Severity Error) [2]
+      let severityWeightedScore = rawPercentage;
+      const highSeverityErrors = sessionItems.filter(item => item.severity === "HIGH").length;
+      
+      if (highSeverityErrors > 0) {
+        severityWeightedScore = Math.max(0, rawPercentage - (highSeverityErrors * EXAM_SIMULATION.HIGH_SEVERITY_PENALTY));
+      }
+
+      // 3. Enforce 60% TORFL A1 Passing Threshold [3]
+      const isPass = severityWeightedScore >= EXAM_SIMULATION.PASSING_THRESHOLD;
+
+      gradingSpan.update({
+        output: {
+          raw_earned_points: earnedPoints,
+          raw_percentage: rawPercentage,
+          high_severity_errors: highSeverityErrors,
+          severity_weighted_score: severityWeightedScore,
+          pass_threshold: EXAM_SIMULATION.PASSING_THRESHOLD,
+          is_pass: isPass,
+          penalty_per_error: EXAM_SIMULATION.HIGH_SEVERITY_PENALTY
+        }
+      });
+      gradingSpan.end();
+
+      const result = {
+        raw_score: earnedPoints,
+        readiness_percentage: severityWeightedScore,
+        status: isPass ? ("PASS" as const) : ("FAIL" as const),
+        examiner_note: isPass 
+          ? "Your performance meets TORFL A1 standards. Keep maintaining consistency."
+          : `Current readiness: ${severityWeightedScore}% - Fail if taken today. Focus on high-severity blockers.`,
+        trace_id: traceId
+      };
+
+      trace.update({
+        output: {
+          success: true,
+          exam_result: result,
+          high_severity_impact: highSeverityErrors > 0 ? `${highSeverityErrors * EXAM_SIMULATION.HIGH_SEVERITY_PENALTY}% penalty applied` : "No high-severity errors",
+          simulation_standards_applied: "TORFL A1"
+        }
+      });
+      trace.end();
+
+      return result;
+    } catch (error) {
+      trace.update({ output: { error: (error as Error).message, status: "failed" } });
+      trace.end();
+      return { raw_score: 0, readiness_percentage: 0, status: "FAIL", examiner_note: "Grading system error.", trace_id: traceId };
+    }
+  }
+
+  /**
+   * Phase 4.3: Severity-Based Progression Logic.
+   * Triggers tier unlocks when high-severity errors drop below the target threshold.
+   */
+  async checkTierUnlock(userId: string): Promise<{
+    current_tier: string;
+    new_tier_unlocked: boolean;
+    reduction_percentage: number;
+    next_tier?: string;
+    trace_id: string;
+  }> {
+    const traceId = this.generateTraceId("tier_unlock");
+    const trace = opikClient.trace({
+      id: traceId,
+      name: `tier_unlock_check_${userId}`,
+      input: { userId },
+      threadId: `progression_${userId}`
+    });
+
+    try {
+      const analysisSpan = trace.span({ name: "tier_analysis", type: "general" });
+
+      // Fetch user stats and current preferences [4, 5]
+      const stats = db.prepare(`
+        SELECT high_severity_errors_count, total_sessions, current_readiness_score 
+        FROM user_stats WHERE user_id = ?
+      `).get(userId) as { high_severity_errors_count: number; total_sessions: number; current_readiness_score: number } | undefined;
+
+      const userPrefs = db.prepare(`SELECT preferences FROM users WHERE id = ?`).get(userId) as { preferences: string } | undefined;
+      
+      let currentTier = "A1_BRONZE";
+      if (stats) {
+        if (stats.current_readiness_score >= PROGRESSION_THRESHOLDS.READINESS_FOR_GOLD) {
+          currentTier = "A1_GOLD";
+        } else if (stats.current_readiness_score >= 70) {
+          currentTier = "A1_SILVER";
+        } else {
+          currentTier = "A1_BRONZE";
+        }
+      }
+
+      // Calculate weekly error trend (last 5 sessions) [6]
+      const recentTrend = db.prepare(`
+        SELECT COUNT(*) as error_count, strftime('%Y-%W', timestamp) as week
+        FROM error_history
+        WHERE user_id = ? AND severity = 'HIGH' AND timestamp > datetime('now', '-35 days')
+        GROUP BY week ORDER BY week DESC LIMIT 5
+      `).all(userId) as Array<{ error_count: number; week: string }>;
+
+      let unlocked = false;
+      let reduction = 0;
+      let nextTier: string | undefined = undefined;
+
+      // Determine next tier based on current tier
+      if (currentTier === "A1_BRONZE") {
+        nextTier = "A1_SILVER";
+      } else if (currentTier === "A1_SILVER") {
+        nextTier = "A1_GOLD";
+      }
+
+      // Check for 30% reduction threshold [7, 8]
+      if (recentTrend.length >= 2) {
+        const latest = recentTrend[0]?.error_count || 0;
+        const previous = recentTrend[1]?.error_count || latest;
+        
+        if (previous > 0) {
+          reduction = (previous - latest) / previous;
+          
+          if (reduction >= PROGRESSION_THRESHOLDS.SEVERITY_REDUCTION_TARGET && stats && stats.total_sessions >= PROGRESSION_THRESHOLDS.MIN_SESSIONS_FOR_EVAL) {
+            unlocked = true;
+            
+            if (currentTier === "A1_BRONZE" && nextTier === "A1_SILVER") {
+              db.prepare(`
+                UPDATE users SET preferences = json_set(COALESCE(preferences, '{}'), '$.proficiency_tier', ?) 
+                WHERE id = ?
+              `).run(nextTier, userId);
+              currentTier = nextTier;
+              nextTier = "A1_GOLD";
+            } else if (currentTier === "A1_SILVER" && nextTier === "A1_GOLD" && stats.current_readiness_score >= PROGRESSION_THRESHOLDS.READINESS_FOR_GOLD) {
+              db.prepare(`
+                UPDATE users SET preferences = json_set(COALESCE(preferences, '{}'), '$.proficiency_tier', ?) 
+                WHERE id = ?
+              `).run(nextTier, userId);
+              currentTier = nextTier;
+              nextTier = undefined; // Type Alignment: undefined allowed
+            }
+          }
+        }
+      }
+
+      analysisSpan.update({
+        output: { 
+          current_tier: currentTier, 
+          new_tier_unlocked: unlocked, 
+          reduction_percentage: Math.round(reduction * 100),
+          next_tier: nextTier, // Type Alignment: undefined allowed
+          trend_data_points: recentTrend.length,
+          threshold_required: PROGRESSION_THRESHOLDS.SEVERITY_REDUCTION_TARGET * 100,
+          minimum_sessions: PROGRESSION_THRESHOLDS.MIN_SESSIONS_FOR_EVAL
+        }
+      });
+      analysisSpan.end();
+      
+      trace.update({
+        output: {
+          success: true,
+          tier_check_completed: true,
+          progression_logic_applied: true
+        }
+      });
+      trace.end();
+
+      return { 
+        current_tier: currentTier, 
+        new_tier_unlocked: unlocked, 
+        reduction_percentage: Math.round(reduction * 100), 
+        next_tier: nextTier, // Type Alignment: undefined allowed
+        trace_id: traceId 
+      };
+    } catch (error) {
+      trace.update({
+        output: {
+          error: (error as Error).message,
+          status: "failed"
+        }
+      });
+      trace.end();
+      return { current_tier: "A1_BRONZE", new_tier_unlocked: false, reduction_percentage: 0, trace_id: traceId };
     }
   }
 

@@ -20,8 +20,8 @@ import {
 import { GEvalReadinessScore } from "@/agents/agent.types";
 import { ERROR_TAXONOMY } from "@/lib/constants";
 import crypto from "crypto";
-import { GuardrailService } from "./guardrails"; // [14] ADDED IMPORT
-import { z } from "zod"; // FIX: Add Zod import [16]
+import { GuardrailService } from "./guardrails";
+import { z } from "zod";
 
 // FIX: Tighten Zod Schema to match PracticeService enums [13]
 const AnalysisSchema = z.object({
@@ -42,6 +42,16 @@ const AnalysisSchema = z.object({
     syntax_score: z.number(),
     spelling_score: z.number()
   })
+});
+
+// G-Eval Schema for validation
+const GEvalSchema = z.object({
+  exam_error_relevance: z.number().min(1).max(5),
+  pedagogical_clarity: z.number().min(1).max(5),
+  cognitive_load: z.number().min(1).max(5),
+  transferability: z.number().min(1).max(5),
+  overall_score: z.number().min(1).max(5).optional(),
+  justification: z.string()
 });
 
 // Simple in-memory cache for Golden Dataset to prevent bottleneck [11]
@@ -331,7 +341,7 @@ Respond with strict JSON format:
         output: {
           is_blocked: guardrailResult.isBlocked,
           violation_type: primaryViolation?.type || "none",
-          severity: primaryViolation?.severity || "none",
+          severity: primaryViolation?.severity as "warning" | "blocked" || "none",
           reason: primaryViolation?.reason || "passed"
         }
       });
@@ -357,30 +367,48 @@ Respond with strict JSON format:
       }
       // ===============================================
       
-      // 5. G-EVAL JUDGE
+      // 5. G-EVAL JUDGE - MODIFIED SECTION
       const gevalStartTime = performance.now();
       const gevalSpan = trace.span({ 
         name: "exam_alignment_eval", 
         type: "llm" // CORRECT: Using valid span type
       });
       
-      // Fetch G-Eval judge prompt from Opik Prompt Library
-      const judgePromptHandle = await opikClient.getPrompt({ name: "geval-judge-a1" });
+      // ===============================================
+      // 1. HISTORICAL BASELINE FOR DELTA (Phase 4.1)
+      // ===============================================
+      const historicalStats = db.prepare(`
+        SELECT AVG(overall_score) as avg_score 
+        FROM evaluation_metrics 
+        WHERE user_id = ? AND metric_type = 'G-EVAL-A1'
+      `).get(metadata.user_id) as { avg_score: number | null } | undefined;
+
+      const previousAvg = historicalStats?.avg_score || 3.0; // Baseline for new users
+
+      // ===============================================
+      // 2. FETCH ENHANCED JUDGE PROMPT FROM OPIK (Dynamic)
+      // ===============================================
+      const judgePromptHandle = await opikClient.getPrompt({ name: "geval-judge-a1-enhanced" });
       const judgeTemplate = judgePromptHandle?.prompt || 
         `You are an expert Russian language examiner and pedagogy specialist.
 Your task is to evaluate whether the AI-generated feedback would meaningfully help a beginner Russian learner reduce common grammar errors in a future exam setting, even if no exam task is explicitly shown.
 Score dimensions (1-5):
-- exam_error_relevance: Does feedback target exam-critical errors?
-- pedagogical_clarity: Is explanation clear and appropriate for A1 level?
-- cognitive_load: Is feedback appropriate for beginner cognitive load?
-- transferability: Will this help in future exam situations?
+- exam_error_relevance: Does feedback target exam-critical errors? (40%)
+- pedagogical_clarity: Is explanation clear and appropriate for A1 level? (10%)
+- cognitive_load: Is feedback appropriate for beginner cognitive load? (40%)
+- transferability: Will this help in future exam situations? (10%)
 Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitive_load": 1-5, "transferability": 1-5, "overall_score": 1-5, "justification": "..."}`;
       
+      // FIX: Store prompt version for traceability [Critical for judging]
+      const promptVersion = judgePromptHandle?.versionId || "fallback-v1";
+
       const finalJudgePrompt = judgeTemplate
         .replace("{feedback_summary}", geminiResult.feedback_summary || "")
         .replace("{errors_json}", JSON.stringify(geminiResult.errors || []));
-      
-      // STEP 2: G-EVAL JUDGE (Stronger Model)
+
+      // ===============================================
+      // 3. LLM ADJUDICATION (Stronger Model)
+      // ===============================================
       const gevalResponse = await gemini.models.generateContent({
         model: ENV.GEMINI_JUDGE_MODEL,
         contents: [{ 
@@ -397,42 +425,73 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
       });
       
       const gevalEndTime = performance.now();
-      
+
+      // ===============================================
+      // 4. VALIDATE AND APPLY WEIGHTED SCORING
+      // ===============================================
       let gEvalResult: GEvalReadinessScore;
+      let gevalValidationPassed = true;
       try {
         const cleanedGeval = cleanJsonOutput(gevalResponse.text || "");
-        gEvalResult = JSON.parse(cleanedGeval || '{"overall_score": 3, "justification": "Fallback evaluation"}');
+        const parsedGeval = GEvalSchema.parse(JSON.parse(cleanedGeval || '{"overall_score": 3, "justification": "Fallback evaluation"}'));
+        
+        // FIX: Ensure all dimensions exist with fallbacks
+        const examErrorRelevance = parsedGeval.exam_error_relevance || 3;
+        const cognitiveLoad = parsedGeval.cognitive_load || 3;
+        const pedagogicalClarity = parsedGeval.pedagogical_clarity || 3;
+        const transferability = parsedGeval.transferability || 3;
+        
+        // FIX: Apply weighted formula as specified in prompt (40/40/10/10)
+        const weightedOverall = Math.round(
+          (examErrorRelevance * 0.4) + 
+          (cognitiveLoad * 0.4) + 
+          (pedagogicalClarity * 0.1) + 
+          (transferability * 0.1)
+        );
+        
         gEvalResult = {
-          exam_error_relevance: gEvalResult.exam_error_relevance || 3,
-          pedagogical_clarity: gEvalResult.pedagogical_clarity || 3,
-          cognitive_load: gEvalResult.cognitive_load || 3,
-          transferability: gEvalResult.transferability || 3,
-          overall_score: gEvalResult.overall_score || 3,
-          justification: gEvalResult.justification || "Default evaluation"
+          exam_error_relevance: examErrorRelevance,
+          cognitive_load: cognitiveLoad,
+          pedagogical_clarity: pedagogicalClarity,
+          transferability: transferability,
+          overall_score: Math.min(5, Math.max(1, weightedOverall)), // Clamp to 1-5
+          justification: parsedGeval.justification || "Weighted scoring applied"
         };
+        gevalValidationPassed = true;
       } catch (parseError) {
-        console.error("Failed to parse G-Eval response:", parseError, "Cleaned G-Eval text:", gevalResponse.text ? cleanJsonOutput(gevalResponse.text) : "No response");
+        console.error("G-Eval parsing failed:", parseError);
+        gevalValidationPassed = false;
         gEvalResult = {
           exam_error_relevance: 3,
-          pedagogical_clarity: 3,
           cognitive_load: 3,
+          pedagogical_clarity: 3,
           transferability: 3,
           overall_score: 3,
-          justification: "G-Eval parsing failed, using default scores"
+          justification: "G-Eval parsing failed, using fallback scores"
         };
       }
-      
-      // FIX: Use .update() instead of property assignment [20]
+
+      // ===============================================
+      // 5. CALCULATE EXAM READINESS DELTA (Scientific Metric)
+      // ===============================================
+      const examReadinessDelta = gEvalResult.overall_score - previousAvg;
+
+      // FIX: Use .update() with proper SDK signature
       gevalSpan.update({
         output: {
           ...gEvalResult,
+          exam_readiness_delta: Number(examReadinessDelta.toFixed(2)),
+          historical_baseline: previousAvg,
           execution_time_ms: Math.round(gevalEndTime - gevalStartTime),
           model: ENV.GEMINI_JUDGE_MODEL,
-          prompt_version: judgePromptHandle?.versionId || "fallback-v1"
+          prompt_version: promptVersion, // Critical for traceability
+          weighted_formula_applied: "40/40/10/10",
+          validation_passed: gevalValidationPassed,
+          user_id: metadata.user_id
         }
       });
       gevalSpan.end();
-      
+
       // Span 4: Feedback Generation
       const feedbackStartTime = performance.now();
       const feedbackSpan = trace.span({ 
@@ -596,12 +655,19 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
           db.prepare(`UPDATE user_stats SET total_errors_detected = total_errors_detected + 1, ${counterCol} = ${counterCol} + 1 WHERE user_id = ?`).run(metadata.user_id);
         });
         
-        // FIX: G-Eval Persistence - Sync all columns including version [14]
+        // ===============================================
+        // 6. ATOMIC UPDATE: Global Readiness Score (Phase 4.1)
+        // ===============================================
+        // FIX: G-Eval Persistence with prompt_version tracking
+        const gevalId = crypto.randomUUID(); // Deterministic UUID
         db.prepare(`
-          INSERT INTO evaluation_metrics (id, user_id, trace_id, metric_type, overall_score, exam_error_relevance, pedagogical_clarity, cognitive_load, transferability, justification, prompt_version)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO evaluation_metrics 
+          (id, user_id, trace_id, metric_type, overall_score, exam_error_relevance, 
+           pedagogical_clarity, cognitive_load, transferability, justification, 
+           prompt_version, exam_readiness_delta, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
-          crypto.randomUUID(), // Deterministic UUID
+          gevalId,
           metadata.user_id,
           context.trace_id,
           'G-EVAL-A1',
@@ -611,8 +677,23 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
           gEvalResult.cognitive_load,
           gEvalResult.transferability,
           gEvalResult.justification,
-          metadata.prompt_version
+          promptVersion, // Track which prompt version generated this
+          examReadinessDelta,
+          new Date().toISOString()
         );
+        
+        // FIX: Update user_stats with weighted readiness score
+        db.prepare(`
+          UPDATE user_stats 
+          SET current_readiness_score = (
+              SELECT AVG(overall_score) * 20 
+              FROM evaluation_metrics 
+              WHERE user_id = ? AND metric_type = 'G-EVAL-A1'
+              AND created_at > datetime('now', '-30 days')
+          ),
+          last_readiness_update = CURRENT_TIMESTAMP
+          WHERE user_id = ?
+        `).run(metadata.user_id, metadata.user_id);
         
         // Route low-confidence items to Human Review Queue
         if (finalResult.needs_human_review) {

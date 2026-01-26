@@ -22,23 +22,29 @@ export default function Dashboard({
 }) {
   const [stats, setStats] = useState<UserStats | null>(null)
   const [todayFocus, setTodayFocus] = useState<any>(null)
+  // NEW: State for Phase 4 Personalized Readiness Data
+  const [readinessData, setReadinessData] = useState<any>(null)
 
   useEffect(() => {
     async function fetchDashboardData() {
       try {
-        // 2. Integrate GET_TODAY endpoint [2, 3]
-        const todayRes = await fetch(`/api/practice/generate/today?userId=${userName}`)
-        const todayData = await todayRes.json()
-        setTodayFocus(todayData.data)
+        // Integrate Existing GET_TODAY and History endpoints
+        const [todayRes, historyRes, readinessRes] = await Promise.all([
+          fetch(`/api/practice/generate/today?userId=${userName}`),
+          fetch(`/api/practice/generate?userId=${userName}`),
+          fetch(`/api/user/readiness-report?userId=${userName}`) // NEW Phase 4 API
+        ])
 
-        // 3. Fetch Mastery Stats from the Practice History API [2, 4]
-        const historyRes = await fetch(`/api/practice/generate?userId=${userName}`)
+        const todayData = await todayRes.json()
         const historyData = await historyRes.json()
-        
+        const readinessReport = await readinessRes.json()
+
+        setTodayFocus(todayData.data)
+        setReadinessData(readinessReport.data) // Map to Phase 4 structure
         setStats({
-          daily_streak: historyData.metadata?.daily_streak || 0, // [1]
-          current_readiness_score: historyData.metadata?.average_performance_score || 0, // [2]
-          completion_rate: historyData.metadata?.completion_rate || 0, // [2]
+          daily_streak: historyData.metadata?.daily_streak || 0,
+          current_readiness_score: historyData.metadata?.average_performance_score || 0,
+          completion_rate: historyData.metadata?.completion_rate || 0,
           total_questions_answered: historyData.metadata?.total_practices || 0,
           high_severity_reduction: historyData.metadata?.outcome_based_metrics?.high_severity_reduction || "Tracking..."
         })
@@ -78,11 +84,43 @@ export default function Dashboard({
           </button>
         </div>
 
-        {/* validation_strict badge [2] */}
+        {/* validation_strict badge */}
         <div className="flex items-center gap-2 mb-4">
           <span className="px-2 py-1 text-xs bg-green-500/10 text-green-500 rounded border border-green-500/20 font-mono">
             All responses schema-validated
           </span>
+        </div>
+
+        {/* NEW: Personalized Exam Readiness Widget (Phase 4.4) */}
+        <div className="bg-gradient-to-r from-red-500/10 to-orange-500/10 border border-red-500/20 rounded-xl p-6 mb-6 space-y-4 animate-slide-up">
+          <div className="flex justify-between items-start">
+            <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+              Personalized Exam Readiness {readinessData?.status_icon}
+            </h3>
+            <span className="text-[10px] bg-red-500/10 text-red-500 px-2 py-0.5 rounded-full font-mono uppercase">
+              {readinessData?.proficiency_tier?.name || "A1 Bronze"}
+            </span>
+          </div>
+          <div className="flex items-end gap-2">
+            <span className="text-5xl font-bold text-red-600 tracking-tight">{readinessData?.readiness_percentage || 0}%</span>
+            <span className="text-sm font-medium text-red-500 mb-1">({readinessData?.status_label || "Calculating..."})</span>
+          </div>
+          
+          {/* Blocker Analysis: Visualizing Top 3 Exam Blockers */}
+          <div className="space-y-2 pt-4 border-t border-red-500/20">
+            <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Main Blockers:</p>
+            <div className="space-y-2">
+              {readinessData?.main_blockers?.map((blocker: any, idx: number) => (
+                <div key={idx} className="flex justify-between items-center">
+                  <span className="text-sm">{blocker.readable_type}</span>
+                  <span className="text-sm font-mono text-red-600">+{blocker.total_count} errors</span>
+                </div>
+              ))}
+              {(!readinessData?.main_blockers || readinessData.main_blockers.length === 0) && (
+                <p className="text-sm text-emerald-600 italic">No major blockers detected.</p>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Stats Grid */}
@@ -102,7 +140,7 @@ export default function Dashboard({
           </div>
         </div>
 
-        {/* outcome_based_metrics section [2] */}
+        {/* outcome_based_metrics section */}
         <div
           className="bg-card border border-border rounded-xl p-4 mb-8 animate-slide-up"
           style={{ animationDelay: "0.2s" }}
@@ -119,7 +157,7 @@ export default function Dashboard({
               </div>
             </div>
             <p className="text-xs text-muted-foreground">
-              Severity Trend: {stats?.high_severity_reduction || "Tracking..."} [2]
+              Severity Trend: {stats?.high_severity_reduction || "Tracking..."}
             </p>
           </div>
         </div>

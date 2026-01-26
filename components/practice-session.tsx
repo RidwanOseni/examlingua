@@ -1,9 +1,10 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import FillInTheBlankCard from "@/components/fill-in-the-blank-card"
 import FeedbackView from "@/components/feedback-view"
 import ProgressBar from "@/components/progress-bar"
+import { Switch } from "@/components/ui/switch" // NEW: Simulation Toggle
 
 // 1. Add this interface near the top of the file to maintain strict typing
 interface GuardrailViolation {
@@ -72,8 +73,14 @@ export default function PracticeSession({
   const [submitted, setSubmitted] = useState(false)
   const [sessionData, setSessionData] = useState<any>(null)
   const [outcomeMessage, setOutcomeMessage] = useState<string | null>(null)
+  
+  // NEW: Phase 4.1 Simulation Mode State
+  const [isSimulationMode, setIsSimulationMode] = useState(false)
+  // NEW: Phase 4.2 Timer Hook (300 seconds = 5 minutes)
+  const [timeLeft, setTimeLeft] = useState(300)
+  const timerRef = useRef<NodeJS.Timeout | null>(null)
 
-  // 1. Handle is_existing flag and load dynamic practice [1, 5]
+  // 1. Handle is_existing flag and load dynamic practice
   useEffect(() => {
     async function loadPractice() {
       const res = await fetch('/api/practice/generate', {
@@ -85,6 +92,33 @@ export default function PracticeSession({
     }
     loadPractice()
   }, [userName])
+
+  // NEW: Timer Effect for Exam Mode
+  useEffect(() => {
+    if (isSimulationMode && !submitted) {
+      timerRef.current = setInterval(() => {
+        setTimeLeft((prev) => {
+          if (prev <= 1) {
+            clearInterval(timerRef.current!)
+            handleAutoSubmit()
+            return 0
+          }
+          return prev - 1
+        })
+      }, 1000)
+    } else {
+      if (timerRef.current) clearInterval(timerRef.current)
+    }
+    return () => { if (timerRef.current) clearInterval(timerRef.current) }
+  }, [isSimulationMode, submitted])
+
+  const handleAutoSubmit = () => handleNext()
+
+  const formatTime = (seconds: number) => {
+    const mins = Math.floor(seconds / 60)
+    const secs = seconds % 60
+    return `${mins}:${secs.toString().padStart(2, '0')}`
+  }
 
   const currentQuestion = QUESTIONS[currentIndex]
   const currentAnswer = answers[currentIndex]
@@ -104,7 +138,7 @@ export default function PracticeSession({
     }
   }
 
-  // 2. Update completion handler to call PUT with performanceScore [1, 6]
+  // 2. Update completion handler to call PUT with performanceScore
   const handleFinish = async (score: number) => {
     const res = await fetch('/api/practice/generate', {
       method: 'PUT',
@@ -115,7 +149,7 @@ export default function PracticeSession({
       })
     })
     const completionResult = await res.json()
-    // 3. Show outcome_message after completion [1, 7]
+    // 3. Show outcome_message after completion
     setOutcomeMessage(completionResult.data.outcome_message)
     
     setTimeout(() => onComplete(), 3000)
@@ -150,23 +184,42 @@ export default function PracticeSession({
       <div className="max-w-2xl mx-auto space-y-6">
         {/* Header */}
         <div className="animate-slide-in">
-          <h1 className="text-2xl font-bold text-foreground mb-1">French Fundamentals</h1>
-          <p className="text-muted-foreground text-sm">Fill in the correct verb conjugation</p>
+          <div className="flex items-center justify-between mb-1">
+            <div>
+              <h1 className="text-2xl font-bold text-foreground">French Fundamentals</h1>
+              <p className="text-muted-foreground text-sm">
+                {isSimulationMode ? `Timer: ${formatTime(timeLeft)}` : "Fill in the correct verb conjugation"}
+              </p>
+            </div>
+            
+            {/* NEW: Simulation Mode Toggle (Phase 4.1) */}
+            <div className="flex flex-col items-end gap-1">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-bold uppercase text-muted-foreground">Exam Mode</span>
+                <Switch 
+                  checked={isSimulationMode} 
+                  onCheckedChange={setIsSimulationMode} 
+                  disabled={submitted} 
+                />
+              </div>
+              <p className="text-[8px] text-muted-foreground">No hints, delayed results</p>
+            </div>
+          </div>
         </div>
 
-        {/* Display estimated_improvement and validation_strict badge [8] */}
+        {/* Display estimated_improvement and validation_strict badge */}
         <div className="flex justify-between items-center p-4 bg-primary/5 border-b border-primary/10">
           <div className="text-xs font-semibold text-primary uppercase tracking-wider">
-            Target: {sessionData?.metadata?.estimated_improvement || 10}% Readiness Boost [8]
+            Target: {sessionData?.metadata?.estimated_improvement || 10}% Readiness Boost
           </div>
           {sessionData?.metadata?.validation_strict && (
             <span className="px-2 py-0.5 text-[10px] bg-primary text-primary-foreground rounded-full">
-              Opik-Validated Response [8]
+              Opik-Validated Response
             </span>
           )}
         </div>
 
-        {/* Handle is_existing flag: Different UI for resumed practice [1, 9] */}
+        {/* Handle is_existing flag: Different UI for resumed practice */}
         {sessionData?.is_existing && (
           <div className="p-2 text-center text-xs bg-muted text-muted-foreground italic">
             Resuming in-progress session...
@@ -209,18 +262,36 @@ export default function PracticeSession({
             isAnswered={isAnswered}
             questionNumber={currentIndex + 1}
             totalQuestions={QUESTIONS.length}
+            isSimulationMode={isSimulationMode}
           />
         ) : (
-          <FeedbackView
-            question={currentQuestion}
-            userAnswer={currentAnswer!}
-            isCorrect={isCorrect}
-            onNext={handleNext}
-            isLastQuestion={currentIndex === QUESTIONS.length - 1}
-          />
+          // Phase 4 Logic: Lock intermediate feedback in Simulation Mode
+          isSimulationMode ? (
+            <div className="bg-card border border-primary/20 rounded-xl p-8 text-center space-y-4 animate-in fade-in zoom-in-95">
+              <div className="h-12 w-12 bg-primary/10 rounded-full flex items-center justify-center mx-auto text-xl">📝</div>
+              <p className="text-sm font-medium">Answer Recorded</p>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Exam simulation active. Your final grade and passing status will be revealed once all items are graded.
+              </p>
+              <button 
+                onClick={handleNext} 
+                className="w-full bg-primary text-primary-foreground py-3 rounded-lg text-sm font-semibold hover:bg-primary/90 transition-colors"
+              >
+                {currentIndex === QUESTIONS.length - 1 ? "Finish Exam" : "Next Question"}
+              </button>
+            </div>
+          ) : (
+            <FeedbackView
+              question={currentQuestion}
+              userAnswer={currentAnswer!}
+              isCorrect={isCorrect}
+              onNext={handleNext}
+              isLastQuestion={currentIndex === QUESTIONS.length - 1}
+            />
+          )
         )}
 
-        {/* Show outcome_message on finish [1, 7] */}
+        {/* Show outcome_message on finish */}
         {outcomeMessage && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm animate-fade-in">
             <div className="bg-card border p-8 rounded-2xl shadow-2xl text-center space-y-4">
