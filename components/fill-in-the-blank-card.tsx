@@ -2,6 +2,7 @@
 
 interface Question {
   id: number
+  context?: string // NEW: Field for dialogue or narrative setup
   text: string
   blanks: string[]
   explanation: string
@@ -41,6 +42,16 @@ export default function FillInTheBlankCard({
             </span>
           )}
         </div>
+        
+        {/* Context Setup: Dialogue or Narrative background */}
+        {question.context && (
+          <div className="mb-6 p-4 bg-muted/50 rounded-xl border-l-4 border-primary/40 italic text-sm text-muted-foreground animate-in fade-in slide-in-from-left-2">
+            <span className="font-semibold not-italic block mb-1 text-xs uppercase tracking-wider text-primary/70">Context Setup:</span>
+            {question.context}
+          </div>
+        )}
+        
+        {/* The actual exercise prompt */}
         <h2 className="text-xl font-semibold text-foreground leading-relaxed">{question.text}</h2>
       </div>
 

@@ -3,6 +3,7 @@ import { Severity } from "@/domain/evaluation/error.types";
 
 // Phase 3.1: Adaptive Practice Generator
 export interface DailyFocus {
+  id?: string;
   today_focus: string;
   reason: string;
   error_type: string;

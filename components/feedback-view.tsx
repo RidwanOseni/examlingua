@@ -42,12 +42,12 @@ export default function FeedbackView({
             <p
               className={`font-bold text-lg ${isCorrect ? "text-green-700 dark:text-green-300" : "text-red-700 dark:text-red-300"}`}
             >
-              {isCorrect ? "Excellent!" : "Not quite"}
+              {isCorrect ? "Excellent!" : "Review Required"}
             </p>
             <p
               className={`text-sm mt-1 ${isCorrect ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
             >
-              {isCorrect ? "You nailed this conjugation!" : "Let's see the correct form and understand why."}
+              {isCorrect ? "You nailed this rule!" : "Let's break down why this didn't work."}
             </p>
           </div>
         </div>
@@ -71,7 +71,9 @@ export default function FeedbackView({
 
       {/* Explanation */}
       <div className="bg-primary/5 border border-primary/20 rounded-xl p-6 space-y-3">
-        <p className="text-xs font-semibold text-foreground uppercase tracking-wide">Why This Is Correct</p>
+        <p className="text-xs font-semibold text-foreground uppercase tracking-wide">
+          {isCorrect ? "Why This Is Correct" : "Understanding the Error"}
+        </p>
         <p className="text-foreground leading-relaxed">{question.explanation}</p>
       </div>
 

@@ -11,63 +11,92 @@ interface UserStats {
   high_severity_reduction: string;
 }
 
+// 2. Add an interface for the history items returned by your backend [10]
+interface PracticeHistoryItem {
+  id: string;
+  grammar_concept: string;
+  focus_date: string;
+  performance_score: number | null;
+  completed: number;
+}
+
 export default function Dashboard({
-  userName,
+  userName,      // This is the persistent UUID used for API calls [2, 4]
+  displayName,   // NEW: Add this to fix the TypeScript error
   onStart,
   onLogout,
 }: {
   userName: string
+  displayName: string // NEW: Define the type here
   onStart: () => void
   onLogout: () => void
 }) {
-  const [stats, setStats] = useState<UserStats | null>(null)
+  const [stats, setStats] = useState<UserStats | null>(null) // Explicit typing for production [3]
   const [todayFocus, setTodayFocus] = useState<any>(null)
   // NEW: State for Phase 4 Personalized Readiness Data
   const [readinessData, setReadinessData] = useState<any>(null)
+  // NEW: State for the "Recent Activity" list
+  const [history, setHistory] = useState<PracticeHistoryItem[]>([])
 
   useEffect(() => {
+    // ADD THIS GUARD: Prevents 400/500 errors during auth load
+    if (!userName || userName === "undefined") {
+      console.log("⏳ Dashboard waiting for valid User ID...");
+      return;
+    }
+
     async function fetchDashboardData() {
       try {
         // Integrate Existing GET_TODAY and History endpoints
         const [todayRes, historyRes, readinessRes] = await Promise.all([
-          fetch(`/api/practice/generate/today?userId=${userName}`),
-          fetch(`/api/practice/generate?userId=${userName}`),
+          fetch(`/api/practice/generate?userId=${userName}`), // Removed /today
+          fetch(`/api/practice/generate/history?userId=${userName}`), // Ensure history endpoint exists
           fetch(`/api/user/readiness-report?userId=${userName}`) // NEW Phase 4 API
         ])
 
-        const todayData = await todayRes.json()
-        const historyData = await historyRes.json()
-        const readinessReport = await readinessRes.json()
+        // 1. MODIFICATION: Individual error handling to prevent UI getting stuck
+        // Handle Today's Focus
+        if (todayRes.ok) {
+          const todayData = await todayRes.json();
+          setTodayFocus(todayData.data);
+        }
 
-        setTodayFocus(todayData.data)
-        setReadinessData(readinessReport.data) // Map to Phase 4 structure
-        setStats({
-          daily_streak: historyData.metadata?.daily_streak || 0,
-          current_readiness_score: historyData.metadata?.average_performance_score || 0,
-          completion_rate: historyData.metadata?.completion_rate || 0,
-          total_questions_answered: historyData.metadata?.total_practices || 0,
-          high_severity_reduction: historyData.metadata?.outcome_based_metrics?.high_severity_reduction || "Tracking..."
-        })
+        // Handle Readiness Report
+        if (readinessRes.ok) {
+          const readinessReport = await readinessRes.json();
+          setReadinessData(readinessReport.data);
+        }
+
+        // Handle Stats/History separately to prevent one failure from blocking the UI
+        if (historyRes.ok) {
+          const historyData = await historyRes.json();
+          
+          // 2. MODIFICATION: Populate the history state from the API response [11]
+          if (historyData.success) {
+            setHistory(historyData.history || []);
+            
+            // 3. FIX: Synchronizing UI keys with the readiness-report API [15]
+            setStats({
+              daily_streak: historyData.metadata?.daily_streak || 0,
+              current_readiness_score: historyData.metadata?.average_performance_score || 0,
+              completion_rate: historyData.metadata?.completion_rate || 0,
+              total_questions_answered: historyData.metadata?.total_practices || 0,
+              // FIX: Map high_severity_reduction correctly from outcome_based_metrics [20, 21]
+              high_severity_reduction: historyData.metadata?.outcome_based_metrics?.high_severity_reduction || "Baseline"
+            });
+          }
+        }
       } catch (e) {
-        console.error("Dashboard sync failed", e)
+        console.error("Dashboard sync partially failed", e)
       }
     }
     fetchDashboardData()
   }, [userName])
 
   const getTodaysFocus = () => {
-    if (todayFocus) {
-      return todayFocus.grammar_concept
-    }
-    const topics = [
-      "French Verb Conjugation",
-      "Spanish Subjunctive Mood",
-      "German Prepositions",
-      "Italian Pronouns",
-      "Portuguese Articles",
-    ]
-    const dayOfYear = Math.floor((Date.now() - new Date(new Date().getFullYear(), 0, 0).getTime()) / 86400000)
-    return topics[dayOfYear % topics.length]
+    // FIX: Remove hardcoded French/Spanish topics [4, 6]
+    if (todayFocus) return todayFocus.grammar_concept || todayFocus.today_focus;
+    return "Russian TORFL A1 Readiness";
   }
 
   return (
@@ -76,7 +105,8 @@ export default function Dashboard({
         {/* Header with logout */}
         <div className="flex justify-between items-start mb-8">
           <div className="animate-slide-in">
-            <h1 className="text-3xl font-bold text-foreground mb-2">Hi, {userName}!</h1>
+            {/* FIX: Use displayName for the greeting instead of the UUID userName [2] */}
+            <h1 className="text-3xl font-bold text-foreground mb-2">Hi, {displayName}!</h1>
             <p className="text-muted-foreground">Welcome back to ExamLingua</p>
           </div>
           <button onClick={onLogout} className="text-sm text-muted-foreground hover:text-foreground transition-colors">
@@ -95,30 +125,42 @@ export default function Dashboard({
         <div className="bg-gradient-to-r from-red-500/10 to-orange-500/10 border border-red-500/20 rounded-xl p-6 mb-6 space-y-4 animate-slide-up">
           <div className="flex justify-between items-start">
             <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
-              Personalized Exam Readiness {readinessData?.status_icon}
+              Personalized Exam Readiness {readinessData?.readiness_summary?.status_icon || "📊"}
             </h3>
             <span className="text-[10px] bg-red-500/10 text-red-500 px-2 py-0.5 rounded-full font-mono uppercase">
-              {readinessData?.proficiency_tier?.name || "A1 Bronze"}
+              {readinessData?.proficiency_progression?.current_tier?.name || "A1 Bronze"}
             </span>
           </div>
           <div className="flex items-end gap-2">
-            <span className="text-5xl font-bold text-red-600 tracking-tight">{readinessData?.readiness_percentage || 0}%</span>
-            <span className="text-sm font-medium text-red-500 mb-1">({readinessData?.status_label || "Calculating..."})</span>
+            <span className="text-5xl font-bold text-red-600 tracking-tight">
+              {readinessData?.readiness_summary?.score || 0}%
+            </span>
+            <span className="text-sm font-medium text-red-500 mb-1">
+              ({readinessData?.readiness_summary?.status || "Calculating..."})
+            </span>
           </div>
           
           {/* Blocker Analysis: Visualizing Top 3 Exam Blockers */}
           <div className="space-y-2 pt-4 border-t border-red-500/20">
             <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Main Blockers:</p>
             <div className="space-y-2">
-              {readinessData?.main_blockers?.map((blocker: any, idx: number) => (
-                <div key={idx} className="flex justify-between items-center">
-                  <span className="text-sm">{blocker.readable_type}</span>
-                  <span className="text-sm font-mono text-red-600">+{blocker.total_count} errors</span>
-                </div>
-              ))}
-              {(!readinessData?.main_blockers || readinessData.main_blockers.length === 0) && (
-                <p className="text-sm text-emerald-600 italic">No major blockers detected.</p>
-              )}
+              {/* 4. FIX: Blocker display fix with correct nested paths [14, 18] */}
+              {readinessData?.readiness_summary?.status === "Awaiting Baseline Assessment" 
+                ? (
+                    <p className="text-muted-foreground italic">Complete your first session to identify exam blockers.</p>
+                  )
+                : (readinessData?.performance_insights?.primary_blockers && readinessData.performance_insights.primary_blockers.length > 0 
+                    ? readinessData.performance_insights.primary_blockers.map((blocker: any, idx: number) => (
+                        <div key={idx} className="flex justify-between items-center">
+                          <span className="text-sm">{blocker.display_name}</span>
+                          <span className="text-sm font-mono text-red-600">+{blocker.frequency} errors</span>
+                        </div>
+                      ))
+                    : (
+                        <p className="text-muted-foreground italic">You've cleared all high-severity blockers for A1!</p>
+                      )
+                  )
+              }
             </div>
           </div>
         </div>
@@ -157,20 +199,53 @@ export default function Dashboard({
               </div>
             </div>
             <p className="text-xs text-muted-foreground">
-              Severity Trend: {stats?.high_severity_reduction || "Tracking..."}
+              Severity Trend: {stats?.high_severity_reduction || "Baseline"}
             </p>
+          </div>
+        </div>
+
+        {/* NEW: Recent Activity Card Section [10, 12] */}
+        <div
+          className="bg-card border border-border rounded-xl p-6 mb-8 animate-slide-up shadow-sm"
+          style={{ animationDelay: "0.3s" }}
+        >
+          <h3 className="text-lg font-bold mb-4 flex items-center gap-2">
+            <span>📜</span> Recent Activity
+          </h3>
+          <div className="space-y-3">
+            {history.length > 0 ? (
+              history.map((item) => (
+                <div key={item.id} className="flex justify-between items-center p-3 rounded-lg bg-muted/50 border border-border/50">
+                  <div>
+                    <p className="font-medium text-sm">{item.grammar_concept}</p>
+                    <p className="text-xs text-muted-foreground">{item.focus_date}</p>
+                  </div>
+                  <div className="text-right">
+                    <span className={`text-xs font-bold px-2 py-1 rounded ${
+                      item.performance_score && item.performance_score >= 80 ? 'bg-green-500/10 text-green-600' : 'bg-amber-500/10 text-amber-600'
+                    }`}>
+                      {item.completed ? `Score: ${item.performance_score}%` : 'In Progress'}
+                    </span>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p className="text-sm text-muted-foreground italic text-center py-4">
+                Complete your first session to see your activity history.
+              </p>
+            )}
           </div>
         </div>
 
         {/* Today's Focus Card */}
         <div
           className="bg-gradient-to-br from-primary/10 to-accent/10 border border-primary/20 rounded-xl p-6 mb-8 animate-slide-up"
-          style={{ animationDelay: "0.3s" }}
+          style={{ animationDelay: "0.4s" }}
         >
           <p className="text-xs font-semibold text-primary uppercase tracking-wide mb-1">Today's Focus</p>
           <h2 className="text-2xl font-bold text-foreground mb-3">{getTodaysFocus()}</h2>
           <p className="text-sm text-muted-foreground">
-            Complete today's 5-question practice session to strengthen your understanding of this topic.
+            {todayFocus?.reason || "Targeting high-severity Russian grammar blockers for your A1 exam."}
           </p>
         </div>
 
@@ -178,7 +253,7 @@ export default function Dashboard({
         <button
           onClick={onStart}
           className="w-full bg-primary text-primary-foreground py-4 px-6 rounded-xl font-semibold text-lg hover:bg-primary/90 active:scale-95 transition-all shadow-lg animate-slide-up"
-          style={{ animationDelay: "0.4s" }}
+          style={{ animationDelay: "0.5s" }}
         >
           Start Today's Session
         </button>

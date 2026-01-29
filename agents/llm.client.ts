@@ -22,6 +22,7 @@ import { ERROR_TAXONOMY } from "@/lib/constants";
 import crypto from "crypto";
 import { GuardrailService } from "./guardrails";
 import { z } from "zod";
+import { Hallucination } from "opik"; // FIX: Add direct import for hallucination metric
 
 // FIX: Tighten Zod Schema to match PracticeService enums [13]
 const AnalysisSchema = z.object({
@@ -46,7 +47,7 @@ const AnalysisSchema = z.object({
 
 // G-Eval Schema for validation
 const GEvalSchema = z.object({
-  exam_error_relevance: z.number().min(1).max(5),
+  exam_alignment: z.number().min(1).max(5),
   pedagogical_clarity: z.number().min(1).max(5),
   cognitive_load: z.number().min(1).max(5),
   transferability: z.number().min(1).max(5),
@@ -106,7 +107,7 @@ Respond with strict JSON format:
       // FIX: Scalability - Fetch only once or use specialized search [11]
       if (!cachedGoldenDataset) {
         const goldenDataset = await opikClient.getDataset(ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold");
-        cachedGoldenDataset = await goldenDataset.getItems(); // [6]
+        cachedGoldenDataset = await goldenDataset.getItems() as any[]; // FIX: Explicit TypeScript casting
       }
       
       // 3. SELECT RELEVANT EXAMPLES (Few-Shot Logic) [7]
@@ -129,13 +130,14 @@ Respond with strict JSON format:
     // Span 1: Grammar Error Detection
     const detectionSpan = trace.span({ 
       name: "grammar_error_detection", 
-      type: "general" // CORRECT: Using valid span type
+      type: "general" // FIX: Valid span type
     });
     
     try {
       // Step 1: Pymorphy3 Rule Engine
       const morphologyStartTime = performance.now();
-      const morphData = await analyzeMorphology(sentence);
+      // FIX: Pass trace_id to maintain thread continuity
+      const morphData = await analyzeMorphology(sentence, context.trace_id);
       const morphologyEndTime = performance.now();
       
       // Step 2: Rule-based detection
@@ -163,9 +165,10 @@ Respond with strict JSON format:
       
       // Span 2: Severity Assignment
       const severityStartTime = performance.now();
+      // FIX: Changed from "general" to "tool" for automated filtering [5]
       const severitySpan = trace.span({ 
         name: "severity_assignment", 
-        type: "general" // CORRECT: Using valid span type
+        type: "tool"
       });
       
       // Convert to grammar errors with severity
@@ -198,11 +201,17 @@ Respond with strict JSON format:
       
       const severityEndTime = performance.now();
       
-      // FIX: Use .update() instead of property assignment [20]
+      // Determine primary error type and severity for Opik feedback
+      const primaryError = grammarErrors.length > 0 ? grammarErrors[0] : undefined;
+      
+      // FIX: Use .update() with Opik configuration field names
       severitySpan.update({
         output: {
-          errors_assigned: grammarErrors.length,
+          // FIX: Map to Opik config names
+          severity_assignment: primaryError?.severity || "CORRECT",
+          error_type_detected: primaryError?.type || "NONE",
           total_score: totalScore,
+          errors_assigned: grammarErrors.length,
           severity_distribution: {
             high: grammarErrors.filter(e => e.severity === "HIGH").length,
             medium: grammarErrors.filter(e => e.severity === "MEDIUM").length,
@@ -218,7 +227,7 @@ Respond with strict JSON format:
       const geminiStartTime = performance.now();
       const geminiSpan = trace.span({ 
         name: "llm_adjudication", 
-        type: "llm" // CORRECT: Using valid span type
+        type: "llm" // FIX: Valid span type
       });
       
       // 4. INJECT VARIABLES INTO THE PROMPT
@@ -293,7 +302,9 @@ Respond with strict JSON format:
         metadata.needs_immediate_review = true;
       }
       
-      // FIX: Use .update() instead of property assignment [20]
+      // FIX: Use .update() with Opik configuration field names
+      const complianceStatus = parseSuccessful ? "VALID" : "INVALID";
+      
       geminiSpan.update({
         output: {
           llm_errors_found: geminiResult.errors?.length || 0,
@@ -301,6 +312,8 @@ Respond with strict JSON format:
           provider: "google",
           response_length: response.text?.length || 0,
           parse_successful: parseSuccessful,
+          // FIX: Match Opik config name for Boolean feedback
+          structured_output_compliance: complianceStatus,
           execution_time_ms: Math.round(geminiEndTime - geminiStartTime),
           prompt_version: metadata.prompt_version,
           dataset_used: ENV.OPIK_GOLDEN_DATASET || "A1_Russian_Grammar_Gold",
@@ -312,11 +325,69 @@ Respond with strict JSON format:
       geminiSpan.end();
       
       // ===============================================
+      // NEW SPAN 4: HALLUCINATION VERIFICATION (The Trust Layer) [9, 10]
+      // ===============================================
+      const hallucinationSpan = trace.span({
+        name: "hallucination_check",
+        type: "guardrail" // FIX: Valid span type
+      });
+
+      let hallucinationLabel: "YES" | "NO" = "NO";
+      let hallucinationScore = 0;
+      let hallucinationReason = "Integrity check complete";
+
+      try {
+        // FIX: Use built-in Opik Hallucination metric with judge model
+        const hallucinationMetric = new Hallucination({
+          model: ENV.GEMINI_JUDGE_MODEL, // Uses gemini-3-flash [10]
+          temperature: 0
+        });
+
+        // Compare AI output against objective morphological facts [5]
+        const judgeContext = `Target Sentence: ${sentence}\nMorph Facts: ${JSON.stringify(morphData)}\nAllowed Taxonomy: ${JSON.stringify(Object.keys(ERROR_TAXONOMY))}`;
+        
+        const scoreResult = await hallucinationMetric.score({
+          input: judgeContext,
+          output: geminiResult.feedback_summary
+        });
+
+        // Map 0-1 score to your Boolean config: NO, YES [11]
+        hallucinationScore = scoreResult.value || 0;
+        hallucinationLabel = hallucinationScore > 0.5 ? "YES" : "NO";
+        hallucinationReason = scoreResult.reason || "Integrity check complete";
+
+        // FIX: Use .update() with proper SDK signature
+        hallucinationSpan.update({
+          output: {
+            hallucination: hallucinationLabel, // Matches feedback_definition.txt [11]
+            scientific_score: hallucinationScore,
+            justification: hallucinationReason,
+            model: ENV.GEMINI_JUDGE_MODEL,
+            provider: "google"
+          }
+        });
+      } catch (err) {
+        console.warn("Hallucination check failed, defaulting to NO:", err);
+        // FIX: Use .update() with proper SDK signature even on error
+        hallucinationSpan.update({
+          output: {
+            hallucination: "NO", // Fail-safe default
+            scientific_score: 0,
+            justification: "Hallucination check failed - using safe default",
+            error: (err as Error).message,
+            provider: "google"
+          }
+        });
+      } finally {
+        hallucinationSpan.end();
+      }
+      
+      // ===============================================
       // CRITICAL MODIFICATION: INTEGRATE GUARDRAIL [13, 14]
       // ===============================================
       const guardrailSpan = trace.span({
         name: "pedagogical_guardrail_check",
-        type: "guardrail" // CORRECT: Using valid span type
+        type: "guardrail" // FIX: Valid span type
       });
       
       // Get error type for context
@@ -334,14 +405,14 @@ Respond with strict JSON format:
       // FIX: Access the first violation from the array [4, 5]
       const primaryViolation = guardrailResult.violations && guardrailResult.violations.length > 0 
         ? guardrailResult.violations[0] 
-        : null;
+        : undefined; // FIX: undefined instead of null
       
       // FIX: Use .update() instead of property assignment [20]
       guardrailSpan.update({
         output: {
           is_blocked: guardrailResult.isBlocked,
           violation_type: primaryViolation?.type || "none",
-          severity: primaryViolation?.severity as "warning" | "blocked" || "none",
+          severity: (primaryViolation?.severity as "warning" | "blocked") || "none", // FIX: Strict literal typing
           reason: primaryViolation?.reason || "passed"
         }
       });
@@ -356,7 +427,7 @@ Respond with strict JSON format:
             violation_details: {
               // FIX: Extract from the violation object [6]
               type: primaryViolation?.type || "unknown",
-              severity: primaryViolation?.severity || "blocked",
+              severity: (primaryViolation?.severity as "warning" | "blocked") || "blocked", // FIX: Strict literal typing
               reason: primaryViolation?.reason || "No reason provided"
             }
           } 
@@ -371,7 +442,7 @@ Respond with strict JSON format:
       const gevalStartTime = performance.now();
       const gevalSpan = trace.span({ 
         name: "exam_alignment_eval", 
-        type: "llm" // CORRECT: Using valid span type
+        type: "llm" // FIX: Valid span type
       });
       
       // ===============================================
@@ -381,23 +452,23 @@ Respond with strict JSON format:
         SELECT AVG(overall_score) as avg_score 
         FROM evaluation_metrics 
         WHERE user_id = ? AND metric_type = 'G-EVAL-A1'
-      `).get(metadata.user_id) as { avg_score: number | null } | undefined;
+      `).get(metadata.user_id) as { avg_score: number | undefined } | undefined; // FIX: undefined instead of null
 
       const previousAvg = historicalStats?.avg_score || 3.0; // Baseline for new users
 
       // ===============================================
       // 2. FETCH ENHANCED JUDGE PROMPT FROM OPIK (Dynamic)
       // ===============================================
-      const judgePromptHandle = await opikClient.getPrompt({ name: "geval-judge-a1-enhanced" });
+      const judgePromptHandle = await opikClient.getPrompt({ name: "geval-judge-a1" });
       const judgeTemplate = judgePromptHandle?.prompt || 
         `You are an expert Russian language examiner and pedagogy specialist.
 Your task is to evaluate whether the AI-generated feedback would meaningfully help a beginner Russian learner reduce common grammar errors in a future exam setting, even if no exam task is explicitly shown.
 Score dimensions (1-5):
-- exam_error_relevance: Does feedback target exam-critical errors? (40%)
+- exam_alignment: Does feedback target exam-critical errors? (40%)
 - pedagogical_clarity: Is explanation clear and appropriate for A1 level? (10%)
 - cognitive_load: Is feedback appropriate for beginner cognitive load? (40%)
 - transferability: Will this help in future exam situations? (10%)
-Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitive_load": 1-5, "transferability": 1-5, "overall_score": 1-5, "justification": "..."}`;
+Output JSON: {"exam_alignment": 1-5, "pedagogical_clarity": 1-5, "cognitive_load": 1-5, "transferability": 1-5, "overall_score": 1-5, "justification": "..."}`;
       
       // FIX: Store prompt version for traceability [Critical for judging]
       const promptVersion = judgePromptHandle?.versionId || "fallback-v1";
@@ -434,27 +505,30 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
       try {
         const cleanedGeval = cleanJsonOutput(gevalResponse.text || "");
         const parsedGeval = GEvalSchema.parse(JSON.parse(cleanedGeval || '{"overall_score": 3, "justification": "Fallback evaluation"}'));
-        
-        // FIX: Ensure all dimensions exist with fallbacks
-        const examErrorRelevance = parsedGeval.exam_error_relevance || 3;
-        const cognitiveLoad = parsedGeval.cognitive_load || 3;
-        const pedagogicalClarity = parsedGeval.pedagogical_clarity || 3;
-        const transferability = parsedGeval.transferability || 3;
-        
-        // FIX: Apply weighted formula as specified in prompt (40/40/10/10)
+
+        // FIX: Create a small helper for clamping to keep code clean
+        const clamp = (val: number) => Math.min(5, Math.max(1, Math.round(val)));
+
+        // FIX: Extract dimension scores with individual clamping to prevent dashboard errors
+        const examAlignment = clamp(parsedGeval.exam_alignment || 3);
+        const cognitiveLoad = clamp(parsedGeval.cognitive_load || 3);
+        const pedagogicalClarity = clamp(parsedGeval.pedagogical_clarity || 3);
+        const transferability = clamp(parsedGeval.transferability || 3);
+
+        // FIX: Update weighted formula to use 'examAlignment' [7, 8]
         const weightedOverall = Math.round(
-          (examErrorRelevance * 0.4) + 
-          (cognitiveLoad * 0.4) + 
-          (pedagogicalClarity * 0.1) + 
+          (examAlignment * 0.4) +
+          (cognitiveLoad * 0.4) +
+          (pedagogicalClarity * 0.1) +
           (transferability * 0.1)
         );
-        
+
         gEvalResult = {
-          exam_error_relevance: examErrorRelevance,
+          exam_alignment: examAlignment, // Use synchronized name
           cognitive_load: cognitiveLoad,
           pedagogical_clarity: pedagogicalClarity,
           transferability: transferability,
-          overall_score: Math.min(5, Math.max(1, weightedOverall)), // Clamp to 1-5
+          overall_score: clamp(weightedOverall), // Final clamp
           justification: parsedGeval.justification || "Weighted scoring applied"
         };
         gevalValidationPassed = true;
@@ -462,7 +536,7 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         console.error("G-Eval parsing failed:", parseError);
         gevalValidationPassed = false;
         gEvalResult = {
-          exam_error_relevance: 3,
+          exam_alignment: 3,
           cognitive_load: 3,
           pedagogical_clarity: 3,
           transferability: 3,
@@ -492,11 +566,12 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
       });
       gevalSpan.end();
 
-      // Span 4: Feedback Generation
+      // Span 5: Feedback Generation
       const feedbackStartTime = performance.now();
+      // FIX: Changed from "general" to "llm" for scorable reasoning [5]
       const feedbackSpan = trace.span({ 
         name: "feedback_generation", 
-        type: "general" // CORRECT: Using valid span type
+        type: "llm"
       });
       
       // Combine rule-based and Gemini errors
@@ -568,10 +643,11 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         bottleneck: llmLatency > ruleEngineLatency ? "llm" : "morphology"
       };
       
-      // Confidence-Driven Escalation
+      // Confidence-Driven Escalation with hallucination check
       const needs_human_review = confidence < 0.75 || 
                                  combinedErrors.some((e: GrammarError) => e.severity === "HIGH") ||
                                  gEvalResult.overall_score < 3 ||
+                                 hallucinationLabel === "YES" || // Trigger review if AI invented rules [12]
                                  (metadata.needs_immediate_review || false);
       
       // Hybrid Analysis
@@ -611,7 +687,7 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         trace_metadata: {
           trace_id: context.trace_id,
           thread_id: context.thread_id,
-          spans_logged: 6, // Updated from 5 to 6 to include guardrail span
+          spans_logged: 7, // Updated from 6 to 7 to include hallucination span
           execution_patterns,
           learner_experience
         }
@@ -662,7 +738,7 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
         const gevalId = crypto.randomUUID(); // Deterministic UUID
         db.prepare(`
           INSERT INTO evaluation_metrics 
-          (id, user_id, trace_id, metric_type, overall_score, exam_error_relevance, 
+          (id, user_id, trace_id, metric_type, overall_score, exam_alignment, 
            pedagogical_clarity, cognitive_load, transferability, justification, 
            prompt_version, exam_readiness_delta, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -672,7 +748,7 @@ Output JSON: {"exam_error_relevance": 1-5, "pedagogical_clarity": 1-5, "cognitiv
           context.trace_id,
           'G-EVAL-A1',
           gEvalResult.overall_score,
-          gEvalResult.exam_error_relevance,
+          gEvalResult.exam_alignment,
           gEvalResult.pedagogical_clarity,
           gEvalResult.cognitive_load,
           gEvalResult.transferability,

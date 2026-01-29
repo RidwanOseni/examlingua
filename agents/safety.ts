@@ -3,15 +3,17 @@ import { Moderation, AnswerRelevance, EvaluationScoreResult } from "opik";
 import { ENV } from "@/config/env";
 
 /**
- * Initializes Opik LLM-as-a-judge metrics for Content Safety
- * Uses Google Gemini model to match your existing implementation
+ * Initializes Opik LLM-as-a-judge metrics for Content Safety.
+ * Uses Google Gemini model to match your existing implementation.
  */
 export const safetyMetrics = {
-  moderation: new Moderation({ 
+  moderation: new Moderation({
     model: ENV.GEMINI_JUDGE_MODEL || "gemini-2.5-flash-lite"
   }),
-  relevance: new AnswerRelevance({ 
-    model: ENV.GEMINI_JUDGE_MODEL || "gemini-2.5-flash-lite"
+  relevance: new AnswerRelevance({
+    model: ENV.GEMINI_JUDGE_MODEL || "gemini-2.5-flash-lite",
+    // FIX: Allow execution in no-context mode for grammar feedback [4]
+    requireContext: false 
   })
 };
 

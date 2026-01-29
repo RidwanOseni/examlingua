@@ -86,7 +86,7 @@ export interface LearnerExperience {
 
 // Custom G-Eval Metric for Exam Alignment (from my_metrics.txt)
 export interface GEvalReadinessScore {
-  exam_error_relevance: number; // 1-5
+  exam_alignment: number; // 1-5
   pedagogical_clarity: number; // 1-5
   cognitive_load: number; // 1-5 (A1 level)
   transferability: number; // 1-5

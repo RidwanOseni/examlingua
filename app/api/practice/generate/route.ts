@@ -4,6 +4,8 @@ import { PracticeService } from "@/domain/practice/practice.service";
 import { withOpikTrace } from "@/agents/llm.base";
 import { TraceMetadata } from "@/domain/evaluation/error.types";
 import { z } from "zod";
+// FIX: Replace the incorrect require("@/lib/db/db") with:
+import db from "@/db/schema"; 
 
 // ZOD SCHEMAS FOR API VALIDATION
 const GeneratePracticeRequestSchema = z.object({
@@ -40,6 +42,14 @@ export async function POST(req: NextRequest) {
     }
     
     const { userId, sessionId, userName, userEmail, threadId } = validation.data;
+
+    // PROFESSIONAL GUARD: Specifically reject "undefined" strings
+    if (!userId || userId === "undefined") {
+      return NextResponse.json(
+        { success: false, error: "A valid, authenticated User ID is required" },
+        { status: 400 }
+      );
+    }
 
     // Create trace metadata matching Phase 2 structure
     const traceMetadata: TraceMetadata = {
@@ -147,138 +157,22 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// GET endpoint to fetch practice history
+// FIX: Remove the logic checking for pathname.endsWith('/history') 
+// from this file and move it to the new file below.
 export async function GET(req: NextRequest) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const userId = searchParams.get("userId");
-    const limit = parseInt(searchParams.get("limit") || "10");
-    
-    if (!userId) {
-      return NextResponse.json(
-        { 
-          success: false, 
-          error: "User ID is required",
-          validation_error: "Missing required parameter: userId"
-        },
-        { status: 400 }
-      );
-    }
-
-    const service = new PracticeService();
-    const history = await service.getUserPracticeHistory(userId, limit) as any[];
-    
-    // Calculate completion rate and estimated improvement from history
-    const completed = history.filter((item: any) => item.completed === 1);
-    const total = history.length;
-    const completionRate = total > 0 ? Math.round((completed.length / total) * 100) : 0;
-    
-    // Calculate average performance score
-    const completedWithScore = completed.filter((item: any) => item.performance_score !== null);
-    const averageScore = completedWithScore.length > 0 
-      ? Math.round(completedWithScore.reduce((sum: number, item: any) => sum + item.performance_score, 0) / completedWithScore.length)
-      : null;
-    
-    return NextResponse.json({
-      success: true,
-      data: history,
-      metadata: {
-        total_practices: total,
-        completed_practices: completed.length,
-        completion_rate: completionRate,
-        average_performance_score: averageScore,
-        estimated_improvement_range: "5-25% per focused practice",
-        outcome_based_metrics: {
-          high_severity_reduction: completed.length > 0 ? "Tracking enabled" : "No data yet",
-          exam_readiness_delta: completionRate > 50 ? "Positive trend" : "Baseline establishing"
-        }
-      },
-      count: history.length
-    });
-
-  } catch (error: any) {
-    console.error("Practice history API error:", error);
-    
-    return NextResponse.json(
-      { 
-        success: false, 
-        error: "Failed to fetch practice history",
-        error_type: error.name || "DatabaseError",
-        recovery_suggestion: "Check database connection and user permissions"
-      },
-      { status: 500 }
-    );
+  // Guard against "undefined" string from frontend
+  const { searchParams } = new URL(req.url);
+  const userId = searchParams.get("userId");
+  
+  if (!userId || userId === "undefined") {
+    return NextResponse.json({ success: false, error: "Valid User ID required" }, { status: 400 });
   }
-}
 
-// PUT endpoint to mark practice as completed
-export async function PUT(req: NextRequest) {
-  try {
-    const rawBody = await req.json();
-    
-    // VALIDATE REQUEST BODY
-    const validation = CompletePracticeRequestSchema.safeParse(rawBody);
-    
-    if (!validation.success) {
-      return NextResponse.json(
-        { 
-          success: false, 
-          error: "Invalid completion data",
-          validation_errors: validation.error.format()
-        },
-        { status: 400 }
-      );
-    }
-    
-    const { userId, focusId, performanceScore } = validation.data;
-
-    const service = new PracticeService();
-    const result = await service.completeDailyPractice(userId, focusId, performanceScore);
-    
-    const response = {
-      success: result.success,
-      data: {
-        completed: result.success,
-        focusId,
-        session_incremented: result.session_incremented,
-        daily_streak_updated: result.daily_streak_updated,
-        outcome_message: result.success ? 
-          "Practice completed successfully. Your learning progress has been recorded." :
-          "Practice could not be completed. It may already be marked as complete."
-      },
-      metadata: {
-        validation_strict: true,
-        performance_score_provided: performanceScore !== null && performanceScore !== undefined,
-        estimated_improvement_realized: result.estimated_improvement_realized || undefined, // Type Alignment: Return undefined rather than null
-        gamification_impact: result.session_incremented ? "Session count increased" : "No change"
-      }
-    };
-    
-    // Add educational outcome message for UI display
-    if (result.success && result.estimated_improvement_realized) {
-      response.data.outcome_message += ` Estimated exam readiness improvement: ${result.estimated_improvement_realized}%.`;
-    }
-    
-    return NextResponse.json(response);
-
-  } catch (error: any) {
-    console.error("Practice completion API error:", error);
-    
-    return NextResponse.json(
-      { 
-        success: false, 
-        error: "Failed to mark practice as completed",
-        error_type: error.name || "CompletionError",
-        error_details: error.message || "Unknown error",
-        recovery_suggestion: "Verify the practice ID and try again. If issue persists, generate a new practice session."
-      },
-      { status: 500 }
-    );
-  }
+  return GET_TODAY(req);
 }
 
 // GET endpoint to get today's practice
-export async function GET_TODAY(req: NextRequest) {
+async function GET_TODAY(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const userId = searchParams.get("userId");
@@ -347,6 +241,72 @@ export async function GET_TODAY(req: NextRequest) {
         error: "Failed to fetch today's practice",
         error_type: error.name || "QueryError",
         recovery_suggestion: "Check database connection and user session"
+      },
+      { status: 500 }
+    );
+  }
+}
+
+// PUT endpoint to mark practice as completed
+export async function PUT(req: NextRequest) {
+  try {
+    const rawBody = await req.json();
+    
+    // VALIDATE REQUEST BODY
+    const validation = CompletePracticeRequestSchema.safeParse(rawBody);
+    
+    if (!validation.success) {
+      return NextResponse.json(
+        { 
+          success: false, 
+          error: "Invalid completion data",
+          validation_errors: validation.error.format()
+        },
+        { status: 400 }
+      );
+    }
+    
+    const { userId, focusId, performanceScore } = validation.data;
+
+    const service = new PracticeService();
+    const result = await service.completeDailyPractice(userId, focusId, performanceScore);
+    
+    const response = {
+      success: result.success,
+      data: {
+        completed: result.success,
+        focusId,
+        session_incremented: result.session_incremented,
+        daily_streak_updated: result.daily_streak_updated,
+        outcome_message: result.success ? 
+          "Practice completed successfully. Your learning progress has been recorded." :
+          "Practice could not be completed. It may already be marked as complete."
+      },
+      metadata: {
+        validation_strict: true,
+        performance_score_provided: performanceScore !== null && performanceScore !== undefined,
+        estimated_improvement_realized: result.estimated_improvement_realized || undefined, // Type Alignment: Return undefined rather than null
+        gamification_impact: result.session_incremented ? "Session count increased" : "No change"
+      }
+    };
+    
+    // Add educational outcome message for UI display
+    if (result.success && result.estimated_improvement_realized) {
+      response.data.outcome_message += ` Estimated exam readiness improvement: ${result.estimated_improvement_realized}%.`;
+    }
+    
+    return NextResponse.json(response);
+
+  } catch (error: any) {
+    console.error("Practice completion API error:", error);
+    
+    return NextResponse.json(
+      { 
+        success: false, 
+        error: "Failed to mark practice as completed",
+        error_type: error.name || "CompletionError",
+        error_details: error.message || "Unknown error",
+        recovery_suggestion: "Verify the practice ID and try again. If issue persists, generate a new practice session."
       },
       { status: 500 }
     );

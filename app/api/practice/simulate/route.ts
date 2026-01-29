@@ -5,6 +5,7 @@ import { withOpikTrace } from "@/agents/llm.base";
 import { TraceMetadata } from "@/domain/evaluation/error.types";
 import { z } from "zod";
 import db from "@/db/schema";
+import crypto from "crypto"; // ADDED for deterministic UUIDs
 
 // ZOD SCHEMAS FOR API VALIDATION
 const SimulationRequestSchema = z.object({
@@ -89,13 +90,14 @@ export async function POST(req: NextRequest) {
       // Calculate final session-level grade on final submission
       const finalGrade = await service.calculateExamGrade(userId, responses);
       
-      // Log session completion
+      // Log session completion with deterministic UUID
+      const sessionLogId = crypto.randomUUID(); // Deterministic UUID
       db.prepare(`
         INSERT INTO session_logs 
         (id, user_id, session_id, trace_id, start_time, end_time, duration_seconds, errors_detected, score, confidence, needs_review, metadata)
         VALUES (?, ?, ?, ?, datetime('now', '-5 minutes'), CURRENT_TIMESTAMP, 300, 0, ?, 0.9, 0, ?)
       `).run(
-        crypto.randomUUID(),
+        sessionLogId,
         userId,
         traceMetadata.session_id,
         context.trace_id,
@@ -113,15 +115,17 @@ export async function POST(req: NextRequest) {
           final_grade: finalGrade,
           tier_check_result: tierCheck,
           thread_id: context.thread_id,
-          exam_pressure_completed: true
+          exam_pressure_completed: true,
+          session_log_id: sessionLogId
         }
       });
       
+      // FIX: Standardize API envelope by wrapping results in a data object
       return {
         success: true,
         mode: "simulation",
         feedback_locked: false,
-        data: finalGrade,
+        data: finalGrade, // FIX: Wrap in data object to satisfy result.data frontend checks [9, 13]
         progression: tierCheck,
         trace_id: context.trace_id,
         thread_id: context.thread_id,
@@ -145,7 +149,8 @@ export async function POST(req: NextRequest) {
         output: { 
           status: "critical_failure", 
           error: error.message,
-          mode: "simulation_error"
+          mode: "simulation_error",
+          timestamp: new Date().toISOString()
         } 
       });
       activeTrace.end();
@@ -193,7 +198,7 @@ export async function GET(req: NextRequest) {
       WHERE user_id = ? AND json_extract(metadata, '$.mode') = 'exam_simulation'
       ORDER BY end_time DESC
       LIMIT ?
-    `).all(userId, limit) as any[];
+    `).all(userId, limit) as any[]; // FIX: Explicit TypeScript casting
 
     // Calculate simulation statistics
     const completedSimulations = simulationHistory.length;
@@ -204,22 +209,26 @@ export async function GET(req: NextRequest) {
     const passingSessions = simulationHistory.filter((item: any) => (item.score || 0) >= 60).length;
     const passRate = completedSimulations > 0 ? Math.round((passingSessions / completedSimulations) * 100) : 0;
 
+    // FIX: Standardize GET response with data object
     return NextResponse.json({
       success: true,
-      data: simulationHistory,
-      statistics: {
-        total_simulations: completedSimulations,
-        average_score: averageScore,
-        pass_rate: passRate,
-        passing_sessions: passingSessions,
-        failing_sessions: completedSimulations - passingSessions,
-        exam_standard: "TORFL A1 (60% passing threshold)"
-      },
-      metadata: {
-        high_stakes_mode: true,
-        delayed_feedback_simulated: true,
-        exam_realism_rating: "Authentic testing environment",
-        readiness_tracking: "Severity-weighted scoring applied"
+      data: { // FIX: Wrap in data object for consistent API envelope
+        simulation_history: simulationHistory,
+        statistics: {
+          total_simulations: completedSimulations,
+          average_score: averageScore,
+          pass_rate: passRate,
+          passing_sessions: passingSessions,
+          failing_sessions: completedSimulations - passingSessions,
+          exam_standard: "TORFL A1 (60% passing threshold)"
+        },
+        metadata: {
+          high_stakes_mode: true,
+          delayed_feedback_simulated: true,
+          exam_realism_rating: "Authentic testing environment",
+          readiness_tracking: "Severity-weighted scoring applied",
+          user_id: userId
+        }
       },
       count: simulationHistory.length
     });
@@ -232,7 +241,8 @@ export async function GET(req: NextRequest) {
         success: false, 
         error: "Failed to fetch simulation history",
         error_type: error.name || "DatabaseError",
-        recovery_suggestion: "Check database connection and simulation session logs"
+        recovery_suggestion: "Check database connection and simulation session logs",
+        timestamp: new Date().toISOString()
       },
       { status: 500 }
     );

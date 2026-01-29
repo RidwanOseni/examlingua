@@ -1,21 +1,29 @@
 "use client"
 
-export default function LessonView({ onRestart }: { onRestart: () => void }) {
+export default function LessonView({
+  onRestart,
+  count = 5,
+  concept = "Russian Case Agreement"
+}: {
+  onRestart: () => void,
+  count?: number,
+  concept?: string
+}) {
   return (
     <div className="min-h-screen bg-background px-4 py-8">
       <div className="max-w-2xl mx-auto space-y-6">
         {/* Header */}
         <div className="text-center space-y-2 mb-8 animate-slide-in">
           <h1 className="text-3xl font-bold text-foreground">Great Work!</h1>
-          <p className="text-muted-foreground">You completed today's 5-question session</p>
+          <p className="text-muted-foreground">You completed today's {count}-question session</p>
         </div>
 
         {/* Lesson Card */}
         <div className="bg-card border border-border rounded-2xl shadow-md p-8 space-y-6 animate-slide-up">
           <div className="space-y-2">
-            <h2 className="text-2xl font-bold text-foreground">Micro-Lesson: French Verb Conjugation</h2>
+            <h2 className="text-2xl font-bold text-foreground">Micro-Lesson: {concept}</h2>
             <p className="text-muted-foreground text-sm">
-              A brief focused lesson connecting all 5 questions you just practiced
+              A brief focused lesson connecting all {count} questions you just practiced
             </p>
           </div>
 
@@ -25,22 +33,21 @@ export default function LessonView({ onRestart }: { onRestart: () => void }) {
               <h3 className="font-bold text-lg">The Three Essential Rules</h3>
               <div className="space-y-3">
                 <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">1. Match the Subject</p>
+                  <p className="font-semibold text-sm mb-1">1. Master Case Government</p>
                   <p className="text-sm text-muted-foreground">
-                    Each subject pronoun (je, tu, il/elle, nous, vous, ils/elles) has its own verb form.
+                    Transitive verbs like 'видеть' require the Accusative case for direct objects (e.g., 'Я вижу книгу').
                   </p>
                 </div>
                 <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">2. Choose the Right Tense</p>
+                  <p className="font-semibold text-sm mb-1">2. Adjective-Noun Agreement</p>
                   <p className="text-sm text-muted-foreground">
-                    Different tenses (present, passé composé, imparfait) tell different stories about when something
-                    happens.
+                    Adjectives must match the noun's gender. Feminine nouns like 'книга' require the '-ая' ending.
                   </p>
                 </div>
                 <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">3. Remember Agreement Rules</p>
+                  <p className="font-semibold text-sm mb-1">3. Present Tense Conjugation</p>
                   <p className="text-sm text-muted-foreground">
-                    With être verbs and feminine subjects, add -e to past participles.
+                    Verb endings must match the person. 'Я' (I) requires the '-ю' or '-у' ending for present tense.
                   </p>
                 </div>
               </div>
@@ -48,9 +55,9 @@ export default function LessonView({ onRestart }: { onRestart: () => void }) {
 
             {/* Practice Tip */}
             <section className="bg-accent/10 border border-accent/20 rounded-lg p-4 space-y-2">
-              <p className="font-semibold text-sm">Your Next Step</p>
+              <p className="font-semibold text-sm">Exam Readiness Tip</p>
               <p className="text-sm text-muted-foreground">
-                Try reading French text aloud and identify these conjugation patterns. Context makes them stick!
+                "Standard SVO (Subject-Verb-Object) word order is the clearest for A1 communication and will help you avoid easy point deductions."
               </p>
             </section>
           </div>

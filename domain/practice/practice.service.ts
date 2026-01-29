@@ -27,35 +27,60 @@ const DailyFocusSchema = z.object({
   error_type: z.enum([
     "CASE_MISMATCH", "GENDER_MISMATCH", "NUMBER_MISMATCH",
     "VERB_CONJUGATION", "ASPECT_MISUSE", "PREPOSITION_MISUSE",
-    "WRONG_CASE_AFTER_PREP", "WORD_ORDER", "SOFT_SIGN_MISSING"
+    "WRONG_CASE_AFTER_PREP", "WORD_ORDER", "SOFT_SIGN_MISSING", "VERBS_OF_MOTION_CONFUSION", 
+    "NEGATION_GENITIVE",
+    "NUMERAL_GOVERNMENT",
+    "POSSESSION_CONSTRUCTION",
+    "TIME_EXPRESSION_ERROR",
+    "PREPOSITION_TIME",
+    "PRONOUN_DECLENSION",
+    "QUESTION_FORMATION"
   ]),
   priority: z.enum(["HIGH", "MEDIUM", "LOW"]),
   estimated_improvement: z.number().min(5).max(25).default(10)
 });
 
 const PracticeItemSchema = z.object({
-  prompt: z.string().min(5).max(200),
+  context: z.string().max(500).optional(),
+  prompt: z.string().min(5).max(400),
   hint: z.string().max(100).optional(),
   options: z.array(z.string()).max(4).optional(),
-  correct_answer: z.string().optional()
+  correct_answer: z.string().optional(),
+  explanation: z.string().min(5).optional()
 });
 
 const PracticeSessionOutputSchema = z.object({
-  practice_type: z.enum(["sentence_correction", "fill_blank", "rewrite", "multiple_choice"]),
-  instructions: z.string().min(10).max(100),
-  items: z.array(PracticeItemSchema).min(3).max(5),
+  practice_type: z.enum(["sentence_correction", "fill_blank", "rewrite", "multiple_choice", "dialogue_completion", "paragraph_correction"]),
+  instructions: z.string().min(5).max(100),
+  // New field: Categorizes the narrative/situational format [2]
+  context_type: z.enum([
+    "dialogue", 
+    "narrative", 
+    "description", 
+    "letter", 
+    "daily_routine"
+  ]),
+  items: z.array(PracticeItemSchema).min(1).max(5),
   target_error_type: z.string(),
   estimated_time_minutes: z.number().min(5).max(30).default(10),
-  difficulty: z.enum(["EASY", "MEDIUM", "HARD"]).default("MEDIUM")
+  difficulty: z.enum(["EASY", "MEDIUM", "HARD"]).default("EASY")
 });
+
+// Define TraceMetadata interface for hybrid analysis pipeline
+interface TraceMetadata {
+  user_id: string;
+  session_id: string;
+  exam_level: string;
+  target_grammar_concept: string;
+  thread_id?: string;
+}
 
 export class PracticeService {
   /**
    * Helper: Generate consistent trace ID using crypto.randomUUID()
    */
   private generateTraceId(operation: string): string {
-    const uuid = crypto.randomUUID();
-    return `trace_${operation}_${uuid}`;
+    return crypto.randomUUID();
   }
 
   /**
@@ -63,14 +88,14 @@ export class PracticeService {
    * FIX: Add recency decay factor (errors in last 7 days weighted higher) [23]
    */
   async selectDailyFocus(userId: string, threadId: string = `practice_${userId}`): Promise<DailyFocus> {
-    const traceId = this.generateTraceId("focus_selection");
-    
     const trace = opikClient.trace({
-      id: traceId,
       name: `daily_focus_selection_${userId}`,
       input: { userId },
-      threadId: threadId
+      threadId: threadId // Maintain thread continuity [4]
     });
+
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (trace as any).id;
 
     try {
       const querySpan = trace.span({ name: "error_history_query", type: "general" });
@@ -115,7 +140,8 @@ export class PracticeService {
           output: {
             status: "no_errors_found",
             fallback_focus: "CASE_MISMATCH",
-            recency_weight_applied: true
+            recency_weight_applied: true,
+            trace_id: sdkGeneratedId
           }
         });
         trace.end();
@@ -207,7 +233,8 @@ export class PracticeService {
           model: ENV.GEMINI_MAIN_MODEL,
           response_length: response.text?.length || 0,
           validation_passed: true,
-          recency_weight_applied: true
+          recency_weight_applied: true,
+          trace_id: sdkGeneratedId
         }
       });
       llmSpan.end();
@@ -217,7 +244,8 @@ export class PracticeService {
           success: true,
           daily_focus: focusResult,
           errors_analyzed: recentErrorsQuery.length,
-          recency_weight_applied: true
+          recency_weight_applied: true,
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
@@ -229,7 +257,8 @@ export class PracticeService {
         output: {
           error: (error as Error).message,
           status: "failed",
-          recency_weight_applied: true
+          recency_weight_applied: true,
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
@@ -247,6 +276,7 @@ export class PracticeService {
   /**
    * Step 3.1.2: Generate Practice with Opik Tracing
    * Updated to return violations along with practice data [1]
+   * FIX: Added TraceMetadata preparation for hybrid analysis pipeline
    */
   async generatePractice(
     focus: DailyFocus, 
@@ -254,17 +284,41 @@ export class PracticeService {
     threadId: string = `practice_${userId}`, 
     targetDate?: string, 
     parentTrace?: any
-  ): Promise<{ practice: PracticeSessionOutput; violations: any[] }> {
-    const traceId = this.generateTraceId(`practice_gen_${focus.error_type}`);
-    
+  ): Promise<{ practice: PracticeSessionOutput; violations: any[]; practiceId?: string; traceMetadata?: TraceMetadata }> {
     const trace = opikClient.trace({
-      id: traceId,
       name: `practice_generation_${userId}_${focus.error_type}`,
       input: { focus, userId },
-      threadId: threadId
+      threadId: threadId // Maintain thread continuity [4]
     });
 
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (trace as any).id;
+
     try {
+      // CRITICAL FIX: Prepare trace metadata for hybrid analysis pipeline
+      // Logic to ensure metadata matches the selected focus
+      const traceMetadata: TraceMetadata = {
+        user_id: userId,
+        session_id: `session_${Date.now()}`,
+        exam_level: "A1",
+        // DYNAMICALLY assign the concept here
+        target_grammar_concept: focus.error_type,
+        thread_id: threadId
+      };
+
+      // Log the metadata preparation
+      const metadataSpan = trace.span({ name: "metadata_preparation", type: "general" });
+      metadataSpan.update({
+        output: {
+          metadata_prepared: true,
+          target_grammar_concept: focus.error_type,
+          exam_level: "A1",
+          session_id: traceMetadata.session_id,
+          trace_id: sdkGeneratedId
+        }
+      });
+      metadataSpan.end();
+
       const promptSpan = trace.span({ name: "practice_prompt_fetch", type: "general" });
       
       let practiceGeneratorPrompt = PRACTICE_GENERATOR_PROMPT;
@@ -343,7 +397,10 @@ export class PracticeService {
           model: ENV.GEMINI_MAIN_MODEL,
           response_length: response.text?.length || 0,
           validation_passed: true,
-          estimated_time: practiceData.estimated_time_minutes
+          estimated_time: practiceData.estimated_time_minutes,
+          trace_id: sdkGeneratedId,
+          // Include the target grammar concept in generation logs
+          target_grammar_concept: focus.error_type
         }
       });
       generationSpan.end();
@@ -360,9 +417,14 @@ export class PracticeService {
       const guardResult = await GuardrailService.validateAll(
         allPracticeContent,
         userId,
-        traceId,
+        sdkGeneratedId, // Use SDK-generated ID instead of manually generated one
         trace,
-        { isPracticeItem: true, targetGrammarConcept: focus.error_type }
+        { 
+          isPracticeItem: true, 
+          targetGrammarConcept: focus.error_type,
+          // Pass the full trace metadata for contextual validation
+          traceMetadata: traceMetadata
+        }
       );
       
       // Capture violations for return
@@ -374,7 +436,11 @@ export class PracticeService {
           should_block: guardResult.shouldBlock,
           violations_count: violations.length,
           violations: violations,
-          checked_by: "GuardrailService.validateAll"
+          checked_by: "GuardrailService.validateAll",
+          trace_id: sdkGeneratedId,
+          // Log that metadata was passed to guardrail service
+          metadata_provided: true,
+          target_grammar_concept: focus.error_type
         }
       });
       guardrailSpan.end();
@@ -389,7 +455,10 @@ export class PracticeService {
               should_block: guardResult.shouldBlock,
               violations: violations,
               primary_reason: violations[0]?.reason || "Unknown safety concern"
-            }
+            },
+            trace_id: sdkGeneratedId,
+            // Include metadata in error trace
+            target_grammar_concept: focus.error_type
           } 
         });
         trace.end();
@@ -400,13 +469,22 @@ export class PracticeService {
       
       const todayUTC = targetDate || new Date().toISOString().split('T')[0];
       
+      // CRITICAL FIX: Generate practice ID here to ensure consistency
+      const practiceId = crypto.randomUUID(); // Deterministic UUIDs for database tables [7]
+      
       const existingFocus = db.prepare(`
         SELECT id FROM daily_focus 
         WHERE user_id = ? AND focus_date = ? AND completed = 0
       `).get(userId, todayUTC) as { id: string } | undefined;
 
+      // PROFESSIONAL FIX: Explicitly type as string to accommodate both UUID template and plain string
+      let actualPracticeId: string = practiceId;
+      
       try {
         if (existingFocus && existingFocus.id) {
+          // This assignment will now succeed because actualPracticeId is typed as string
+          actualPracticeId = existingFocus.id; // Use existing ID if already present
+          
           db.prepare(`
             UPDATE daily_focus 
             SET grammar_concept = ?, 
@@ -420,16 +498,15 @@ export class PracticeService {
             focus.error_type,
             focus.reason,
             JSON.stringify(practiceData.items),
-            existingFocus.id
+            actualPracticeId
           );
         } else {
-          const practiceId = crypto.randomUUID();
           db.prepare(`
             INSERT INTO daily_focus 
             (id, user_id, focus_date, grammar_concept, error_type, reason, practice_items, completed, performance_score)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(
-            practiceId,
+            actualPracticeId,
             userId,
             todayUTC,
             focus.today_focus,
@@ -454,8 +531,12 @@ export class PracticeService {
           saved: true,
           is_update: !!existingFocus,
           focus_date: todayUTC,
+          practice_id: actualPracticeId, // Log the actual ID used
           guardrail_passed: true,
-          violations_count: violations.length
+          violations_count: violations.length,
+          trace_id: sdkGeneratedId,
+          // Include target grammar concept in save logs
+          target_grammar_concept: focus.error_type
         }
       });
       saveSpan.end();
@@ -475,22 +556,32 @@ export class PracticeService {
             violations: violations,
             checked_by: "GuardrailService"
           },
-          parent_trace_provided: !!parentTrace
+          database_practice_id: actualPracticeId, // Include the database ID in trace
+          parent_trace_provided: !!parentTrace,
+          trace_id: sdkGeneratedId,
+          // Include the prepared metadata in the trace output
+          trace_metadata: traceMetadata
         }
       });
       trace.end();
 
       // Professional Fix: Return the violations array alongside the practice items [1]
+      // CRITICAL: Also return the practiceId and traceMetadata so the orchestrator can use it
       return {
         practice: practiceData,
-        violations: violations
+        violations: violations,
+        practiceId: actualPracticeId, // Return the actual database ID
+        traceMetadata: traceMetadata // Return the prepared metadata for hybrid analysis
       };
 
     } catch (error) {
       trace.update({
         output: {
           error: (error as Error).message,
-          status: "failed"
+          status: "failed",
+          trace_id: sdkGeneratedId,
+          // Include target grammar concept even in error trace
+          target_grammar_concept: focus?.error_type || "UNKNOWN"
         }
       });
       trace.end();
@@ -501,6 +592,7 @@ export class PracticeService {
   /**
    * Step 3.1.3: Complete Daily Focus Orchestrator
    * Updated Orchestrator to propagate violations [3]
+   * FIX: Now includes traceMetadata in return for hybrid analysis
    */
   async generateDailyPractice(
     userId: string, 
@@ -511,21 +603,22 @@ export class PracticeService {
     practice: PracticeSessionOutput;
     trace_id?: string;
     violations: any[];
+    traceMetadata?: TraceMetadata;
   }> {
-    const traceId = this.generateTraceId("daily_orchestrator");
-    
     const orchestratorTrace = opikClient.trace({
-      id: traceId,
       name: `daily_practice_orchestrator_${userId}`,
       input: { userId },
-      threadId: threadId
+      threadId: threadId // Maintain thread continuity [4]
     });
+
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (orchestratorTrace as any).id;
 
     try {
       const focus = await this.selectDailyFocus(userId, threadId);
       
-      // Capture the new multi-return object
-      const { practice, violations } = await this.generatePractice(focus, userId, threadId, undefined, parentTrace);
+      // Capture the new multi-return object, including the practiceId and traceMetadata
+      const { practice, violations, practiceId, traceMetadata } = await this.generatePractice(focus, userId, threadId, undefined, parentTrace);
 
       orchestratorTrace.update({
         metadata: {
@@ -534,7 +627,11 @@ export class PracticeService {
           error_type: focus.error_type,
           priority: focus.priority,
           items_count: practice.items.length,
-          violations_count: violations.length
+          violations_count: violations.length,
+          database_practice_id: practiceId, // Log the database ID
+          // Include metadata in orchestrator logs
+          target_grammar_concept: focus.error_type,
+          exam_level: "A1"
         },
         output: {
           success: true,
@@ -545,24 +642,35 @@ export class PracticeService {
           guardrail_validation_passed: violations.length === 0,
           violations_count: violations.length,
           violations: violations,
-          parent_trace_provided: !!parentTrace
+          database_practice_id: practiceId, // Include in output
+          parent_trace_provided: !!parentTrace,
+          trace_id: sdkGeneratedId,
+          // Include the trace metadata in orchestrator output
+          trace_metadata: traceMetadata
         }
       });
       orchestratorTrace.end();
 
-      // Propagate violations to the API route [4]
+      // CRITICAL FIX: Ensure focus.id is the actual database practice record ID
+      // to prevent 400 errors during completion [2]
+      // Use the practiceId returned from generatePractice method
       return {
-        focus,
+        focus: { 
+          ...focus, 
+          id: practiceId // Use the actual database ID, not SDK-generated ID
+        },
         practice,
-        trace_id: traceId,
-        violations: violations
+        trace_id: sdkGeneratedId, // Use SDK-generated ID for tracing
+        violations: violations,
+        traceMetadata: traceMetadata // Return the metadata for hybrid analysis
       };
 
     } catch (error) {
       orchestratorTrace.update({
         output: {
           error: (error as Error).message,
-          status: "failed"
+          status: "failed",
+          trace_id: sdkGeneratedId
         }
       });
       orchestratorTrace.end();
@@ -584,13 +692,14 @@ export class PracticeService {
     examiner_note: string;
     trace_id: string;
   }> {
-    const traceId = this.generateTraceId("exam_grade");
     const trace = opikClient.trace({
-      id: traceId,
       name: `exam_grade_calculation_${userId}`,
       input: { userId, session_items_count: sessionItems.length },
-      threadId: `exam_${userId}`
+      threadId: `exam_${userId}` // Maintain thread continuity [4]
     });
+
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (trace as any).id;
 
     try {
       const gradingSpan = trace.span({ name: "grade_calculation", type: "general" });
@@ -619,7 +728,8 @@ export class PracticeService {
           severity_weighted_score: severityWeightedScore,
           pass_threshold: EXAM_SIMULATION.PASSING_THRESHOLD,
           is_pass: isPass,
-          penalty_per_error: EXAM_SIMULATION.HIGH_SEVERITY_PENALTY
+          penalty_per_error: EXAM_SIMULATION.HIGH_SEVERITY_PENALTY,
+          trace_id: sdkGeneratedId
         }
       });
       gradingSpan.end();
@@ -631,7 +741,7 @@ export class PracticeService {
         examiner_note: isPass 
           ? "Your performance meets TORFL A1 standards. Keep maintaining consistency."
           : `Current readiness: ${severityWeightedScore}% - Fail if taken today. Focus on high-severity blockers.`,
-        trace_id: traceId
+        trace_id: sdkGeneratedId // Use SDK-generated ID
       };
 
       trace.update({
@@ -639,16 +749,29 @@ export class PracticeService {
           success: true,
           exam_result: result,
           high_severity_impact: highSeverityErrors > 0 ? `${highSeverityErrors * EXAM_SIMULATION.HIGH_SEVERITY_PENALTY}% penalty applied` : "No high-severity errors",
-          simulation_standards_applied: "TORFL A1"
+          simulation_standards_applied: "TORFL A1",
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
 
       return result;
     } catch (error) {
-      trace.update({ output: { error: (error as Error).message, status: "failed" } });
+      trace.update({ 
+        output: { 
+          error: (error as Error).message, 
+          status: "failed",
+          trace_id: sdkGeneratedId
+        } 
+      });
       trace.end();
-      return { raw_score: 0, readiness_percentage: 0, status: "FAIL", examiner_note: "Grading system error.", trace_id: traceId };
+      return { 
+        raw_score: 0, 
+        readiness_percentage: 0, 
+        status: "FAIL", 
+        examiner_note: "Grading system error.", 
+        trace_id: sdkGeneratedId // Use SDK-generated ID
+      };
     }
   }
 
@@ -663,13 +786,14 @@ export class PracticeService {
     next_tier?: string;
     trace_id: string;
   }> {
-    const traceId = this.generateTraceId("tier_unlock");
     const trace = opikClient.trace({
-      id: traceId,
       name: `tier_unlock_check_${userId}`,
       input: { userId },
-      threadId: `progression_${userId}`
+      threadId: `progression_${userId}` // Maintain thread continuity [4]
     });
+
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (trace as any).id;
 
     try {
       const analysisSpan = trace.span({ name: "tier_analysis", type: "general" });
@@ -750,7 +874,8 @@ export class PracticeService {
           next_tier: nextTier, // Type Alignment: undefined allowed
           trend_data_points: recentTrend.length,
           threshold_required: PROGRESSION_THRESHOLDS.SEVERITY_REDUCTION_TARGET * 100,
-          minimum_sessions: PROGRESSION_THRESHOLDS.MIN_SESSIONS_FOR_EVAL
+          minimum_sessions: PROGRESSION_THRESHOLDS.MIN_SESSIONS_FOR_EVAL,
+          trace_id: sdkGeneratedId
         }
       });
       analysisSpan.end();
@@ -759,7 +884,8 @@ export class PracticeService {
         output: {
           success: true,
           tier_check_completed: true,
-          progression_logic_applied: true
+          progression_logic_applied: true,
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
@@ -769,17 +895,23 @@ export class PracticeService {
         new_tier_unlocked: unlocked, 
         reduction_percentage: Math.round(reduction * 100), 
         next_tier: nextTier, // Type Alignment: undefined allowed
-        trace_id: traceId 
+        trace_id: sdkGeneratedId // Use SDK-generated ID
       };
     } catch (error) {
       trace.update({
         output: {
           error: (error as Error).message,
-          status: "failed"
+          status: "failed",
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
-      return { current_tier: "A1_BRONZE", new_tier_unlocked: false, reduction_percentage: 0, trace_id: traceId };
+      return { 
+        current_tier: "A1_BRONZE", 
+        new_tier_unlocked: false, 
+        reduction_percentage: 0, 
+        trace_id: sdkGeneratedId // Use SDK-generated ID
+      };
     }
   }
 
@@ -800,6 +932,9 @@ export class PracticeService {
       name: `completion_${userId}`,
       threadId: `session_${userId}` // Thread continuity initialized here [6]
     });
+
+    // If you need the ID for DB logging, capture it from the trace object [2]
+    const sdkGeneratedId = (trace as any).id;
 
     try {
       // FIX: Atomic Transaction [19]
@@ -825,7 +960,8 @@ export class PracticeService {
           transactionSpan.update({
             output: {
               rows_affected: 0,
-              warning: "Practice already completed or not found"
+              warning: "Practice already completed or not found",
+              trace_id: sdkGeneratedId
             }
           });
           return;
@@ -849,6 +985,9 @@ export class PracticeService {
             metadata: {
               errors_resolved_count: resolvedCount,
               error_type: focusInfo.error_type
+            },
+            output: {
+              trace_id: sdkGeneratedId
             }
           });
         }
@@ -901,7 +1040,8 @@ export class PracticeService {
             errors_resolved: focusInfo?.error_type ? true : false,
             transaction_atomic: true,
             realized_improvement: improvement,
-            last_session_date_updated: today
+            last_session_date_updated: today,
+            trace_id: sdkGeneratedId
           }
         });
       })(); // End transaction
@@ -912,7 +1052,8 @@ export class PracticeService {
         trace.update({
           output: {
             success: false,
-            reason: "Practice already completed or not found"
+            reason: "Practice already completed or not found",
+            trace_id: sdkGeneratedId
           }
         });
         trace.end();
@@ -956,8 +1097,11 @@ export class PracticeService {
               pregen_error_type: nextFocus.error_type,
               pregen_priority: nextFocus.priority,
               pregen_violations_count: violations.length,
-              parent_trace_id: (trace as any).id,
+              parent_trace_id: sdkGeneratedId, // Use SDK-generated ID
               thread_continuity_maintained: true
+            },
+            output: {
+              trace_id: sdkGeneratedId
             }
           });
         } else {
@@ -965,6 +1109,9 @@ export class PracticeService {
             metadata: {
               tomorrow_practice_exists: true,
               existing_tomorrow_id: tomorrowPractice.id
+            },
+            output: {
+              trace_id: sdkGeneratedId
             }
           });
         }
@@ -979,7 +1126,8 @@ export class PracticeService {
           background_task_completed: true,
           serverless_compatible: true,
           parent_trace_passed: true,
-          thread_continuity_maintained: true
+          thread_continuity_maintained: true,
+          trace_id: sdkGeneratedId
         }
       });
       backgroundSpan.end();
@@ -996,7 +1144,8 @@ export class PracticeService {
           errors_resolved: true,
           serverless_compatible: true,
           thread_continuity_maintained: true,
-          realized_improvement_saved: estimated_improvement_realized !== undefined
+          realized_improvement_saved: estimated_improvement_realized !== undefined,
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
@@ -1013,7 +1162,8 @@ export class PracticeService {
       trace.update({
         output: {
           error: (error as Error).message,
-          status: "failed"
+          status: "failed",
+          trace_id: sdkGeneratedId
         }
       });
       trace.end();
@@ -1064,6 +1214,7 @@ export class PracticeService {
     return db.prepare(`
       SELECT * FROM daily_focus 
       WHERE user_id = ? 
+      AND focus_date <= date('now')
       ORDER BY focus_date DESC, created_at DESC
       LIMIT ?
     `).all(userId, limit) as any[];

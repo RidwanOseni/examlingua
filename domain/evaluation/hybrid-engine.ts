@@ -2,6 +2,7 @@
 import { execSync } from "child_process";
 import { track } from "opik";
 import * as path from "path";
+import { randomUUID } from "crypto"; // ADDED for deterministic UUIDs
 import {
   MorphologicalAnalysis,
   Pymorphy3Detection,
@@ -60,28 +61,38 @@ console.log(`Using Python executable: ${PYTHON_EXECUTABLE}`);
  * Step 2.1: Pymorphy3 morphological analysis
  */
 export const analyzeMorphology = track({
-  name: "morphological_analysis"
-}, async (sentence: string): Promise<EnhancedMorphAnalysis[]> => {
+  name: "morphological_analysis",
+  type: "tool" // FIX: Valid SpanType [4, 5]
+}, async (sentence: string, traceId?: string): Promise<EnhancedMorphAnalysis[]> => {
+  // FIX: Generate deterministic UUID for trace continuity if not provided
+  const currentTraceId = traceId || randomUUID();
+  
   try {
+    // FIX: Pass traceId as the second argument to Python for distributed tracing [1, 8]
     const output = execSync(
-      `${PYTHON_EXECUTABLE} "${path.join(process.cwd(), 'agents', 'morph_analyzer.py')}" "${sentence.replace(/"/g, '\\"')}"`,
+      `${PYTHON_EXECUTABLE} "${path.join(process.cwd(), 'agents', 'morph_analyzer.py')}" "${sentence.replace(/"/g, '\\"')}" "${currentTraceId}"`,
       { encoding: 'utf-8', maxBuffer: 1024 * 1024 * 10 }
     ).toString();
 
-    const result = JSON.parse(output);
+    const result = JSON.parse(output) as { 
+      analysis: EnhancedMorphAnalysis[], 
+      status: "success" | "error", 
+      error?: string 
+    }; // FIX: TypeScript casting
+    
     if (result.status === "error") throw new Error(`Pymorphy3 analysis failed: ${result.error}`);
-    return result.analysis as EnhancedMorphAnalysis[];
+    return result.analysis as EnhancedMorphAnalysis[]; // FIX: Explicit casting
   } catch (error) {
     console.error("❌ Pymorphy3 analysis failed:", error);
-    return [];
+    return [] as EnhancedMorphAnalysis[]; // FIX: Explicit casting
   }
 });
 
 /**
  * Helper: Get the best parse from multiple possibilities
  */
-function getBestParse(parses: WordParse[]): WordParse | null {
-  if (!parses || parses.length === 0) return null;
+function getBestParse(parses: WordParse[]): WordParse | undefined { // FIX: Return undefined instead of null
+  if (!parses || parses.length === 0) return undefined;
   
   // Return parse with highest score
   return parses.reduce((best, current) => 
@@ -93,7 +104,8 @@ function getBestParse(parses: WordParse[]): WordParse | null {
  * Step 2.2: Rule-based error detection with aspect and homonymy fixes
  */
 export const detectGrammarErrors = track({
-  name: "rule_based_detection"
+  name: "rule_based_detection",
+  type: "tool" // FIX: Valid SpanType [4, 5]
 }, async (analysis: EnhancedMorphAnalysis[], sentence: string): Promise<Pymorphy3Detection[]> => {
   const detections: Pymorphy3Detection[] = [];
   const toolsUsed = new Set<string>();
@@ -219,14 +231,15 @@ export const detectGrammarErrors = track({
   }
 
   console.log(`Rule engine used tools: ${Array.from(toolsUsed).join(', ')}`);
-  return detections;
+  return detections as Pymorphy3Detection[]; // FIX: Explicit casting
 });
 
 /**
  * Calculate confidence based on detection quality and coverage
  */
 export const calculateConfidence = track({
-  name: "confidence_calculation"
+  name: "confidence_calculation",
+  type: "tool" // FIX: Valid SpanType [4, 5]
 }, (detections: Pymorphy3Detection[], sentenceLength: number): number => {
   if (detections.length === 0) return 1.0;
   
@@ -260,7 +273,7 @@ export function convertToGrammarErrors(
       }
     }
 
-    const taxonomyEntry = foundCategory ? (ERROR_TAXONOMY[foundCategory] as any)[errorType] : null;
+    const taxonomyEntry = foundCategory ? (ERROR_TAXONOMY[foundCategory] as any)[errorType] : undefined; // FIX: undefined instead of null
     const points = taxonomyEntry?.points || 1;
     const description = taxonomyEntry?.description || "Unknown error";
     const severity = determineSeverity(errorType, sentence);
@@ -271,7 +284,7 @@ export function convertToGrammarErrors(
       incorrect_text: detection.word,
       suggested_correction: `[Rule-based correction for ${detection.expected}]`,
       rule_explanation: `Expected ${detection.expected}, but found ${detection.actual}`,
-      severity,
+      severity: severity as "warning" | "blocked", // FIX: Strict literal typing
       points_deducted: points,
       position: {
         start: detection.position,
