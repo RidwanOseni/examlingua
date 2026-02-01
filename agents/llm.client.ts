@@ -23,11 +23,21 @@ import crypto from "crypto";
 import { GuardrailService } from "./guardrails";
 import { z } from "zod";
 import { Hallucination } from "opik"; // FIX: Add direct import for hallucination metric
+import { traceable } from "langsmith/traceable"; // ADDED: Import traceable
 
 // FIX: Tighten Zod Schema to match PracticeService enums [13]
 const AnalysisSchema = z.object({
   errors: z.array(z.object({
-    type: z.enum(["CASE_MISMATCH", "GENDER_MISMATCH", "NUMBER_MISMATCH", "VERB_CONJUGATION", "ASPECT_MISUSE", "PREPOSITION_MISUSE", "WRONG_CASE_AFTER_PREP", "WORD_ORDER", "SOFT_SIGN_MISSING"]),
+    type: z.enum([
+      // Original types
+      "CASE_MISMATCH", "GENDER_MISMATCH", "NUMBER_MISMATCH", "VERB_CONJUGATION", 
+      "ASPECT_MISUSE", "PREPOSITION_MISUSE", "WRONG_CASE_AFTER_PREP", 
+      "WORD_ORDER", "SOFT_SIGN_MISSING",
+      // NEW: Add missing error types from lib/constants.ts
+      "VERBS_OF_MOTION_CONFUSION", "NEGATION_GENITIVE", "NUMERAL_GOVERNMENT",
+      "POSSESSION_CONSTRUCTION", "TIME_EXPRESSION_ERROR", "PREPOSITION_TIME",
+      "PRONOUN_DECLENSION", "QUESTION_FORMATION"
+    ]),
     description: z.string(),
     incorrect_text: z.string(),
     suggested_correction: z.string(),
@@ -55,6 +65,48 @@ const GEvalSchema = z.object({
   justification: z.string()
 });
 
+// NEW: Practice Generation Response Schema
+const PracticeResponseSchema = z.object({
+  practice_type: z.enum(['fill_blank', 'multiple_choice', 'dialogue_completion', 'paragraph_correction', 'rewrite', 'sentence_correction']),
+  instructions: z.string(),
+  context_type: z.enum(['dialogue', 'narrative', 'description', 'letter', 'daily_routine']),
+  items: z.array(z.object({
+    context: z.string().optional(),
+    prompt: z.string(),
+    hint: z.string().optional(),
+    options: z.array(z.string()).optional(),
+    correct_answer: z.string(),
+    explanation: z.string(),
+    validation_metadata: z.object({
+      error_type: z.string(),
+      severity: z.enum(['HIGH', 'MEDIUM', 'LOW']),
+      category: z.enum(['Pronouns', 'Word Order', 'Adjective Agreement', 'Final Mastery', 'Spelling', 'Verbs', 'Nouns', 'Prepositions', 'Numerals']).optional(),
+      aspect_context: z.enum(['Habitual', 'Duration', 'One-time', 'Regular', 'Specific']).optional(),
+      exam_format: z.string().optional(),
+      common_error: z.string().optional(),
+      acceptable_answers: z.array(z.object({
+        type: z.enum(['full_sentence', 'target_word', 'ending_only', 'phonetic_variant', 'option_index', 'partial_match']),
+        value: z.string(),
+        normalized_value: z.string(),
+        confidence_weight: z.number().min(0).max(1)
+      })),
+      expected_features: z.object({
+        case: z.enum(['nomn', 'gent', 'datv', 'accs', 'ablt', 'loct']).optional(),
+        gender: z.enum(['masc', 'femn', 'neut']).optional(),
+        number: z.enum(['sing', 'plur']).optional(),
+        aspect: z.enum(['perf', 'impf']).optional(),
+        animacy: z.enum(['anim', 'inan']).optional()
+      }),
+      note: z.string().optional(),
+      question_type: z.string().optional(),
+      time_category: z.string().optional(),
+      possession_type: z.string().optional()
+    })
+  })).min(1).max(5),
+  estimated_time_minutes: z.number().min(5).max(15),
+  difficulty: z.enum(['EASY', 'MEDIUM', 'HARD'])
+});
+
 // Simple in-memory cache for Golden Dataset to prevent bottleneck [11]
 let cachedGoldenDataset: any[] | null = null;
 
@@ -76,6 +128,9 @@ const cleanJsonOutput = (text: string): string => {
   return withoutMarkdown;
 };
 
+// ===============================================
+// EXISTING FUNCTION (NO CHANGES NEEDED)
+// ===============================================
 export async function analyzeWithHybridPipeline(
   sentence: string, 
   metadata: TraceMetadata
@@ -806,3 +861,266 @@ Output JSON: {"exam_alignment": 1-5, "pedagogical_clarity": 1-5, "cognitive_load
     }
   });
 }
+
+// ===============================================
+// NEW FUNCTION: Practice Item Generation (ADDED)
+// ===============================================
+
+// Types for practice generation
+interface PracticeGenerationMetadata {
+  user_id: string;
+  error_type: string;
+  today_focus: string;
+  trace_id?: string;
+  thread_id?: string;
+}
+
+export const generatePracticeItems = traceable(async (
+  errorType: string,
+  todayFocus: string,
+  metadata: PracticeGenerationMetadata
+) => {
+  return withOpikTrace({
+    ...metadata,
+    error_type: errorType,
+    today_focus: todayFocus,
+    operation: "practice_generation"
+  }, async (trace, context) => {
+    
+    const generationStartTime = performance.now();
+    
+    // 1. Fetch practice generation prompt from Opik
+    const practicePromptHandle = await opikClient.getPrompt({ name: "practice-generator-a1" });
+    const systemPromptTemplate = practicePromptHandle?.prompt || 
+      `You are a TORFL A1 exam content specialist and Russian language examiner. Your task is to generate contextual, exam-realistic practice items based on specific grammar weaknesses.`;
+    
+    const promptVersion = practicePromptHandle?.versionId || "fallback-v1";
+    
+    // 2. Prepare the input variables for the prompt
+    const promptVariables = {
+      error_type: errorType,
+      today_focus: todayFocus
+    };
+    
+    // Format the prompt using the Opik-managed template
+    let formattedPrompt = systemPromptTemplate;
+    
+    // Replace template variables
+    if (practicePromptHandle?.format) {
+      formattedPrompt = practicePromptHandle.format(promptVariables);
+    } else {
+      // Manual replacement if format method not available
+      formattedPrompt = formattedPrompt
+        .replace("{{error_type}}", errorType)
+        .replace("{{today_focus}}", todayFocus)
+        .replace("{error_type}", errorType)
+        .replace("{today_focus}", todayFocus);
+    }
+    
+    // 3. LLM Generation for Practice Items
+    const generationSpan = trace.span({
+      name: "practice_item_generation",
+      type: "llm"
+    });
+    
+    try {
+      const response = await gemini.models.generateContent({
+        model: ENV.GEMINI_MAIN_MODEL,
+        contents: [{
+          role: "user",
+          parts: [{
+            text: formattedPrompt
+          }]
+        }],
+        config: {
+          temperature: 0.1,
+          maxOutputTokens: 2000,
+          responseMimeType: "application/json"
+        }
+      });
+      
+      const generationEndTime = performance.now();
+      
+      let practiceResult;
+      let parseSuccessful = true;
+      let complianceStatus: "VALID" | "INVALID" = "VALID";
+      
+      try {
+        const cleanedText = cleanJsonOutput(response.text || "");
+        practiceResult = PracticeResponseSchema.parse(JSON.parse(cleanedText));
+        parseSuccessful = true;
+        complianceStatus = "VALID";
+      } catch (parseError) {
+        console.error("Failed to parse practice generation response:", parseError);
+        parseSuccessful = false;
+        complianceStatus = "INVALID";
+        
+        // Fail-closed fallback
+        practiceResult = {
+          practice_type: "fill_blank",
+          instructions: "Complete the sentence",
+          context_type: "dialogue",
+          items: [{
+            prompt: "Generation failed. Please try again.",
+            correct_answer: "error",
+            explanation: "The practice generator encountered an error.",
+            validation_metadata: {
+              error_type: errorType,
+              severity: "MEDIUM",
+              acceptable_answers: [{
+                type: "full_sentence",
+                value: "error",
+                normalized_value: "error",
+                confidence_weight: 1.0
+              }],
+              expected_features: {}
+            }
+          }],
+          estimated_time_minutes: 5,
+          difficulty: "MEDIUM"
+        };
+      }
+      
+      // 4. Map to Opik feedback config
+      const opikFeedback = {
+        cognitive_load: calculatePracticeCognitiveLoad(practiceResult.difficulty),
+        pedagogical_clarity: calculatePracticeClarity(practiceResult),
+        exam_alignment: calculatePracticeExamAlignment(practiceResult),
+        hallucination: "NO" as "YES" | "NO", // Default to NO, could be enhanced with verification
+        structured_output_compliance: complianceStatus,
+        severity_assignment: practiceResult.items[0]?.validation_metadata?.severity || "MEDIUM",
+        error_type_detected: errorType as any, // Cast to your error type enum
+        user_feedback: "👍" as "👍" | "👎" // Default
+      };
+      
+      // Update span with Opik feedback mapping
+      generationSpan.update({
+        output: {
+          practice_items_generated: practiceResult.items.length,
+          practice_type: practiceResult.practice_type,
+          error_type_targeted: errorType,
+          parse_successful: parseSuccessful,
+          structured_output_compliance: complianceStatus,
+          cognitive_load_assigned: opikFeedback.cognitive_load,
+          pedagogical_clarity_assigned: opikFeedback.pedagogical_clarity,
+          exam_alignment_assigned: opikFeedback.exam_alignment,
+          model: ENV.GEMINI_MAIN_MODEL,
+          provider: "google",
+          execution_time_ms: Math.round(generationEndTime - generationStartTime),
+          prompt_version: promptVersion
+        }
+      });
+      
+      generationSpan.end();
+      
+      // 5. Store practice items in database
+      db.transaction(() => {
+        practiceResult.items.forEach((item: any, index: number) => {
+          const practiceId = crypto.randomUUID();
+          db.prepare(`
+            INSERT INTO practice_items 
+            (id, trace_id, user_id, error_type, practice_type, context_type, 
+             instructions, prompt, hint, correct_answer, explanation, options,
+             estimated_time_minutes, difficulty, validation_metadata, 
+             grammar_rule, common_mistakes, learning_objective, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            practiceId,
+            context.trace_id,
+            metadata.user_id,
+            errorType,
+            practiceResult.practice_type,
+            practiceResult.context_type,
+            practiceResult.instructions,
+            item.prompt,
+            item.hint || "",
+            item.correct_answer,
+            item.explanation,
+            item.options ? JSON.stringify(item.options) : null,
+            practiceResult.estimated_time_minutes,
+            practiceResult.difficulty,
+            JSON.stringify(item.validation_metadata),
+            todayFocus,
+            JSON.stringify([errorType]),
+            `Master ${errorType} in ${todayFocus} context`,
+            new Date().toISOString()
+          );
+        });
+      })();
+      
+      return {
+        ...practiceResult,
+        trace_metadata: {
+          trace_id: context.trace_id,
+          thread_id: context.thread_id,
+          opik_feedback: opikFeedback,
+          generation_time_ms: Math.round(generationEndTime - generationStartTime)
+        }
+      };
+      
+    } catch (error) {
+      generationSpan.update({
+        output: {
+          error: (error as Error).message,
+          status: "failed",
+          provider: "google"
+        }
+      });
+      generationSpan.end();
+      throw error;
+    }
+  });
+}, {
+  name: "generate_practice_items",
+  metadata: {
+    version: "1.0",
+    feature: "A1_practice_generation"
+  }
+});
+
+// Helper functions for practice generation
+const calculatePracticeCognitiveLoad = (difficulty: string): number => {
+  switch (difficulty) {
+    case 'EASY': return 2;
+    case 'MEDIUM': return 3;
+    case 'HARD': return 4;
+    default: return 3;
+  }
+};
+
+const calculatePracticeClarity = (practiceResult: any): number => {
+  // Score based on explanation quality and instructions
+  let score = 3;
+  
+  if (practiceResult.instructions && practiceResult.instructions.length < 50) {
+    score += 1; // Short, clear instructions
+  }
+  
+  const hasGoodExplanations = practiceResult.items.every((item: any) => 
+    item.explanation && item.explanation.includes("окончание")
+  );
+  
+  if (hasGoodExplanations) {
+    score += 1; // Good morphological explanations
+  }
+  
+  return Math.min(5, score);
+};
+
+const calculatePracticeExamAlignment = (practiceResult: any): number => {
+  // Score based on exam alignment
+  let score = 3;
+  
+  const examPracticeTypes = ['multiple_choice', 'fill_blank', 'dialogue_completion'];
+  const examContextTypes = ['dialogue', 'narrative', 'letter'];
+  
+  if (examPracticeTypes.includes(practiceResult.practice_type)) {
+    score += 1;
+  }
+  
+  if (examContextTypes.includes(practiceResult.context_type)) {
+    score += 1;
+  }
+  
+  return Math.min(5, score);
+});

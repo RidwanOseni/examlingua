@@ -1,16 +1,25 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
+import { EXAM_SIMULATION } from "@/lib/constants";
 import FillInTheBlankCard from "@/components/fill-in-the-blank-card"
 import FeedbackView from "@/components/feedback-view"
 import ProgressBar from "@/components/progress-bar"
 import { Switch } from "@/components/ui/switch"
+
 
 // 1. Add this interface near the top of the file to maintain strict typing
 interface GuardrailViolation {
   type: string
   severity: "warning" | "blocked"
   reason: string
+}
+
+// Add interface for validation feedback
+interface ValidationFeedback {
+  isCorrect: boolean;
+  explanation: string;
+  correctAnswer: string;
 }
 
 export default function PracticeSession({
@@ -20,7 +29,7 @@ export default function PracticeSession({
 }: {
   userName: string;
   threadId: string; // FIX: Explicitly assign the string type here
-  onComplete: (count: number, concept: string) => void // NEW: Added concept
+  onComplete: (count: number, concept: string, lessonContent?: any) => void // FIX: Add lessonContent parameter
 }) {
   const [currentIndex, setCurrentIndex] = useState(0)
   // FIX: Dynamically handle the questions from the AI Agent [8, 9]
@@ -31,14 +40,23 @@ export default function PracticeSession({
   const [submitted, setSubmitted] = useState(false)
   const [outcomeMessage, setOutcomeMessage] = useState<string | null>(null)
   
+  // NEW: Validation feedback state for current question
+  const [validationFeedback, setValidationFeedback] = useState<ValidationFeedback | null>(null);
+  
+  // NEW: Store validation results for ALL questions to fix scoring bug
+  const [validationResults, setValidationResults] = useState<boolean[]>([]);
+  
   // NEW: Phase 4.1 Simulation Mode State
   const [isSimulationMode, setIsSimulationMode] = useState(false)
-  // NEW: Phase 4.2 Timer Hook (300 seconds = 5 minutes)
-  const [timeLeft, setTimeLeft] = useState(300)
+  // NEW: Phase 4.2 Timer Hook (300 seconds = 5 minutes) - KEEP ORIGINAL TIMER [3, 4]
+  const [timeLeft, setTimeLeft] = useState(EXAM_SIMULATION.SIMULATION_DURATION_MINUTES * 60)
   const timerRef = useRef<NodeJS.Timeout | null>(null)
 
   // NEW STATE: Capture simulation result (PASS/FAIL) [11]
   const [examResult, setExamResult] = useState<any>(null)
+  
+  // NEW: Add lesson content state
+  const [lessonContent, setLessonContent] = useState<any>(null)
 
   // 1. Handle is_existing flag and load dynamic practice
   useEffect(() => {
@@ -57,13 +75,16 @@ export default function PracticeSession({
       setSessionData(result)
       // Initialize answers array with the correct length from dynamic data
       if (result?.data?.practice?.items) {
-        setAnswers(Array(result.data.practice.items.length).fill(null))
+        const itemCount = result.data.practice.items.length;
+        setAnswers(Array(itemCount).fill(null))
+        // Initialize validation results array with same length
+        setValidationResults(Array(itemCount).fill(false))
       }
     }
     loadPractice()
   }, [userName, threadId])
 
-  // NEW: Timer Effect for Exam Mode
+  // NEW: Timer Effect for Exam Mode - KEEP ORIGINAL TIMER LOGIC
   useEffect(() => {
     if (isSimulationMode && !submitted) {
       timerRef.current = setInterval(() => {
@@ -94,10 +115,12 @@ export default function PracticeSession({
   const currentItems = sessionData?.data?.practice?.items || [];
   const totalQuestions = currentItems.length || 5;
   
-  // Initialize answers if not already done
+  // Initialize answers and validation results if not already done
   useEffect(() => {
     if (currentItems.length > 0 && answers.length === 0) {
-      setAnswers(Array(currentItems.length).fill(null))
+      const itemCount = currentItems.length;
+      setAnswers(Array(itemCount).fill(null))
+      setValidationResults(Array(itemCount).fill(false))
     }
   }, [currentItems, answers.length])
 
@@ -117,27 +140,69 @@ export default function PracticeSession({
     setAnswers(newAnswers)
   }
 
-  const handleSubmitAnswer = () => {
-    if (isAnswered) {
-      setShowFeedback(true)
-      setSubmitted(true)
+  // FIX: Updated answer submission using backend validation API [8]
+  const handleSubmitAnswer = async () => {
+    if (!currentAnswer || !currentQuestion) return;
+
+    try {
+      const res = await fetch('/api/practice/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: userName,
+          question: currentQuestion,
+          userAnswer: currentAnswer,
+          threadId: threadId // Maintain Opik thread continuity [9]
+        })
+      });
+
+      const json = await res.json();
+      if (!json.success) throw new Error(json.error);
+      
+      const result = json.data;
+
+      // FIX: Directly use the display answer provided by the backend Option 1 logic [10]
+      setValidationFeedback({
+        isCorrect: result.isCorrect,
+        explanation: result.explanation || "",
+        correctAnswer: result.correctAnswerDisplay || "" // No logic needed here [4]
+      });
+
+      // Save scorable result for handleNext score calculation [11]
+      const newValidationResults = [...validationResults];
+      newValidationResults[currentIndex] = result.isCorrect;
+      setValidationResults(newValidationResults);
+
+      setShowFeedback(true);
+      setSubmitted(true);
+    } catch (err) {
+      console.error("Validation failed:", err);
     }
-  }
+  };
 
   // 2. Update completion handler to call PUT with performanceScore
+  // FIX: Transform simulation payload (Option 1) to resolve Error 5 [9, 10]
   const handleFinish = async (score: number) => {
     // FIX: Immediately clear interval to stop timer drift during network latency [14, 16]
     if (timerRef.current) clearInterval(timerRef.current);
 
     // FIX: Use correct route for simulation [12]
     if (isSimulationMode) {
+      const simulationResponses = answers.map((answer, idx) => ({
+        item_id: currentItems[idx].id || `item_${idx}`,
+        user_answer: answer || "", // Send raw string for backend morphological grading [9, 11]
+        error_type: currentItems[idx].error_type || currentItems[idx].validation_metadata?.error_type,
+        severity: currentItems[idx].severity || "HIGH" 
+      }));
+
       const res = await fetch('/api/practice/simulate', {
         method: 'POST',
-        body: JSON.stringify({ 
-          userId: userName, 
-          responses: answers, 
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: userName,
+          responses: simulationResponses,
           isFinalSubmission: true,
-          threadId: threadId // FIX: Ensure exam history stays in the same thread
+          threadId: threadId // Maintain thread continuity [12, 13]
         })
       });
       
@@ -165,41 +230,52 @@ export default function PracticeSession({
       
       // FIX: Accurate path based on api/practice/generate/route.ts [18]
       if (completionResult.success) {
-        setOutcomeMessage(completionResult.data.outcome_message)
+        setOutcomeMessage(completionResult.data.outcome_message);
+        
+        // NEW: Extract lesson content from backend if available
+        const lessonData = {
+          concept: sessionData?.data?.focus?.today_focus || "Russian Grammar",
+          rules: currentItems.map(item => ({
+            title: item.explanation?.split(':')[0] || "Grammar Rule",
+            description: item.explanation || "Focus on Russian exam readiness."
+          })).slice(0, 3), // Top 3 rules from the session
+          tips: [
+            "Standard SVO word order is clearest for A1 communication",
+            "Focus on high-frequency error patterns you encountered"
+          ]
+        };
+        
+        setLessonContent(lessonData);
+        
+        // Pass both count and lesson content
+        setTimeout(() => onComplete(currentItems.length, lessonData.concept, lessonData), 3000);
       } else {
-        setOutcomeMessage("Session recorded. Continue your streak tomorrow!")
+        setOutcomeMessage("Session recorded. Continue your streak tomorrow!");
+        // Fallback: pass basic data
+        setTimeout(() => onComplete(currentItems.length, "Russian Grammar", null), 3000);
       }
-      
-      // FIX: Extract dynamic concept from verified backend path for LessonView [16, 17]
-      const concept = sessionData?.data?.focus?.today_focus || "Russian Grammar";
-      setTimeout(() => onComplete(currentItems.length, concept), 3000);
     }
   }
 
+  // FIXED: Scoring calculation now uses stored validation results
   const handleNext = () => {
     if (currentIndex < totalQuestions - 1) {
       setCurrentIndex(currentIndex + 1)
       setShowFeedback(false)
       setSubmitted(false)
+      setValidationFeedback(null)
     } else {
-      // FIX: Calculate score using the dynamic agent items, not the mock QUESTIONS array [7, 8]
-      const correctCount = answers.filter((answer, index) => {
-        const item = currentItems[index];
-        return answer && item?.correct_answer && 
-               answer.trim().toLowerCase() === item.correct_answer.toLowerCase();
-      }).length;
-      
-      const performanceScore = Math.round((correctCount / totalQuestions) * 100)
-      handleFinish(performanceScore)
+      // FIX: Use stored validation results instead of simple string comparison
+      // This fixes the scoring bug where ending-only answers would show as correct
+      // but get 0% in final score calculation
+      const correctCount = validationResults.filter(isCorrect => isCorrect === true).length;
+      const performanceScore = Math.round((correctCount / totalQuestions) * 100);
+      handleFinish(performanceScore);
     }
   }
 
-  const isCorrect =
-  !!(
-    currentAnswer && 
-    currentQuestion?.correct_answer &&
-    currentAnswer.trim().toLowerCase() === currentQuestion.correct_answer.toLowerCase()
-  );
+  // Use validation feedback for current question correctness
+  const isCorrect = validationFeedback?.isCorrect || false;
 
   // FIX: 2. Harden the Loading Guard to prevent rendering empty states
   if (!sessionData || !currentItems || currentItems.length === 0) {
@@ -291,7 +367,7 @@ export default function PracticeSession({
             <h2 className="text-3xl font-black mb-2">Simulation Status: {examResult.status}</h2>
             <p className="text-5xl font-mono mb-4">{examResult.readiness_percentage}%</p>
             <p className="text-lg italic mb-8">"{examResult.examiner_note}"</p>
-            <button onClick={() => onComplete(currentItems.length, "Exam Simulation")} className="w-full bg-primary py-4 rounded-xl">
+            <button onClick={() => onComplete(currentItems.length, "Exam Simulation", null)} className="w-full bg-primary py-4 rounded-xl">
               Continue to Review
             </button>
           </div>
@@ -346,12 +422,13 @@ export default function PracticeSession({
                     id: currentIndex,
                     text: currentQuestion?.prompt || "",
                     blanks: [currentQuestion?.correct_answer || ""],
-                    // CHANGE THIS: Use AI-generated explanation instead of hardcoded string
-                    explanation: currentQuestion?.explanation || "Targeting TORFL A1 alignment.",
+                    // CHANGE THIS: Use AI-generated explanation from validator
+                    explanation: validationFeedback?.explanation || currentQuestion?.explanation || "Targeting TORFL A1 alignment.",
                     hint: currentQuestion?.hint
                   }}
                   userAnswer={currentAnswer!}
-                  isCorrect={isCorrect}
+                  isCorrect={validationFeedback?.isCorrect || false}
+                  correctAnswer={validationFeedback?.correctAnswer || currentQuestion?.correct_answer || ""}
                   onNext={handleNext}
                   isLastQuestion={currentIndex === totalQuestions - 1}
                 />

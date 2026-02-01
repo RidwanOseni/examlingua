@@ -25,11 +25,13 @@ export default function Dashboard({
   displayName,   // NEW: Add this to fix the TypeScript error
   onStart,
   onLogout,
+  onRefresh,     // NEW: Add refresh function prop
 }: {
   userName: string
   displayName: string // NEW: Define the type here
   onStart: () => void
   onLogout: () => void
+  onRefresh: () => void // NEW: Define refresh function type
 }) {
   const [stats, setStats] = useState<UserStats | null>(null) // Explicit typing for production [3]
   const [todayFocus, setTodayFocus] = useState<any>(null)
@@ -37,6 +39,36 @@ export default function Dashboard({
   const [readinessData, setReadinessData] = useState<any>(null)
   // NEW: State for the "Recent Activity" list
   const [history, setHistory] = useState<PracticeHistoryItem[]>([])
+  // NEW: Add a refresh state
+  const [lastUpdate, setLastUpdate] = useState(Date.now())
+  // NEW: Add loading state for readiness data
+  const [isLoadingReadiness, setIsLoadingReadiness] = useState(true)
+
+  // NEW: Function to handle resuming practice
+  const handleResumePractice = async (practiceId: string) => {
+    try {
+      const res = await fetch('/api/practice/generate', {
+        method: 'POST',
+        body: JSON.stringify({ 
+          userId: userName,
+          practiceId: practiceId // Send the practice ID to resume
+        })
+      });
+      const result = await res.json();
+      if (result.success && result.data) {
+        // Store the practice data in localStorage to resume
+        localStorage.setItem('resumePractice', JSON.stringify(result.data));
+        onStart(); // Trigger practice session
+      }
+    } catch (error) {
+      console.error("Failed to resume practice:", error);
+    }
+  };
+
+  // NEW: Add refresh function
+  const refreshDashboard = () => {
+    setLastUpdate(Date.now());
+  };
 
   useEffect(() => {
     // ADD THIS GUARD: Prevents 400/500 errors during auth load
@@ -46,52 +78,51 @@ export default function Dashboard({
     }
 
     async function fetchDashboardData() {
+      setIsLoadingReadiness(true); // Start loading
       try {
-        // Integrate Existing GET_TODAY and History endpoints
-        const [todayRes, historyRes, readinessRes] = await Promise.all([
+        // FIX: Reorder API calls - put slower readiness report first to prevent partial render
+        const [readinessRes, todayRes, historyRes] = await Promise.all([
+          fetch(`/api/user/readiness-report?userId=${userName}`), // Slower API - put first
           fetch(`/api/practice/generate?userId=${userName}`), // Removed /today
-          fetch(`/api/practice/generate/history?userId=${userName}`), // Ensure history endpoint exists
-          fetch(`/api/user/readiness-report?userId=${userName}`) // NEW Phase 4 API
+          fetch(`/api/practice/generate/history?userId=${userName}`) // Ensure history endpoint exists
         ])
 
-        // 1. MODIFICATION: Individual error handling to prevent UI getting stuck
-        // Handle Today's Focus
-        if (todayRes.ok) {
-          const todayData = await todayRes.json();
-          setTodayFocus(todayData.data);
-        }
-
-        // Handle Readiness Report
+        // 1. Handle Readiness Report FIRST (slower API)
         if (readinessRes.ok) {
           const readinessReport = await readinessRes.json();
           setReadinessData(readinessReport.data);
         }
 
-        // Handle Stats/History separately to prevent one failure from blocking the UI
+        // 2. Handle Today's Focus
+        if (todayRes.ok) {
+          const todayData = await todayRes.json();
+          setTodayFocus(todayData.data);
+        }
+
+        // 3. Handle Stats/History
         if (historyRes.ok) {
           const historyData = await historyRes.json();
           
-          // 2. MODIFICATION: Populate the history state from the API response [11]
           if (historyData.success) {
             setHistory(historyData.history || []);
             
-            // 3. FIX: Synchronizing UI keys with the readiness-report API [15]
             setStats({
               daily_streak: historyData.metadata?.daily_streak || 0,
               current_readiness_score: historyData.metadata?.average_performance_score || 0,
               completion_rate: historyData.metadata?.completion_rate || 0,
               total_questions_answered: historyData.metadata?.total_practices || 0,
-              // FIX: Map high_severity_reduction correctly from outcome_based_metrics [20, 21]
               high_severity_reduction: historyData.metadata?.outcome_based_metrics?.high_severity_reduction || "Baseline"
             });
           }
         }
       } catch (e) {
         console.error("Dashboard sync partially failed", e)
+      } finally {
+        setIsLoadingReadiness(false); // End loading
       }
     }
     fetchDashboardData()
-  }, [userName])
+  }, [userName, lastUpdate]) // Update the effect dependency
 
   const getTodaysFocus = () => {
     // FIX: Remove hardcoded French/Spanish topics [4, 6]
@@ -109,9 +140,18 @@ export default function Dashboard({
             <h1 className="text-3xl font-bold text-foreground mb-2">Hi, {displayName}!</h1>
             <p className="text-muted-foreground">Welcome back to ExamLingua</p>
           </div>
-          <button onClick={onLogout} className="text-sm text-muted-foreground hover:text-foreground transition-colors">
-            Logout
-          </button>
+          <div className="flex flex-col items-end gap-2">
+            <button onClick={onLogout} className="text-sm text-muted-foreground hover:text-foreground transition-colors">
+              Logout
+            </button>
+            {/* NEW: Refresh button */}
+            <button 
+              onClick={refreshDashboard} 
+              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+            >
+              ↻ Refresh
+            </button>
+          </div>
         </div>
 
         {/* validation_strict badge */}
@@ -144,8 +184,10 @@ export default function Dashboard({
           <div className="space-y-2 pt-4 border-t border-red-500/20">
             <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Main Blockers:</p>
             <div className="space-y-2">
-              {/* 4. FIX: Blocker display fix with correct nested paths [14, 18] */}
-              {readinessData?.readiness_summary?.status === "Awaiting Baseline Assessment" 
+              {/* FIX: Add loading check to prevent partial render */}
+              {isLoadingReadiness ? (
+                <p className="text-muted-foreground italic">Loading readiness assessment...</p>
+              ) : readinessData?.readiness_summary?.status === "Awaiting Baseline Assessment" 
                 ? (
                     <p className="text-muted-foreground italic">Complete your first session to identify exam blockers.</p>
                   )
@@ -215,16 +257,27 @@ export default function Dashboard({
           <div className="space-y-3">
             {history.length > 0 ? (
               history.map((item) => (
-                <div key={item.id} className="flex justify-between items-center p-3 rounded-lg bg-muted/50 border border-border/50">
+                <div 
+                  key={item.id} 
+                  className="flex justify-between items-center p-3 rounded-lg bg-muted/50 border border-border/50 hover:border-primary/50 transition-colors cursor-pointer"
+                  onClick={() => !item.completed && handleResumePractice(item.id)} // Make clickable
+                >
                   <div>
                     <p className="font-medium text-sm">{item.grammar_concept}</p>
                     <p className="text-xs text-muted-foreground">{item.focus_date}</p>
                   </div>
                   <div className="text-right">
                     <span className={`text-xs font-bold px-2 py-1 rounded ${
-                      item.performance_score && item.performance_score >= 80 ? 'bg-green-500/10 text-green-600' : 'bg-amber-500/10 text-amber-600'
+                      item.completed && item.performance_score && item.performance_score >= 80 
+                        ? 'bg-green-500/10 text-green-600' 
+                        : item.completed 
+                        ? 'bg-amber-500/10 text-amber-600'
+                        : 'bg-blue-500/10 text-blue-600 hover:bg-blue-500/20' // Different color for in-progress
                     }`}>
-                      {item.completed ? `Score: ${item.performance_score}%` : 'In Progress'}
+                      {item.completed 
+                        ? `Score: ${item.performance_score || 0}%`
+                        : 'Click to Resume'
+                      }
                     </span>
                   </div>
                 </div>

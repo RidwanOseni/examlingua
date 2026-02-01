@@ -1,14 +1,32 @@
 "use client"
 
+interface LessonRule {
+  title: string;
+  description: string;
+}
+
 export default function LessonView({
   onRestart,
   count = 5,
-  concept = "Russian Case Agreement"
+  concept = "Russian Case Agreement",
+  rules = [], // NEW: Dynamic rules array
+  tips = [] // NEW: Dynamic tips array
 }: {
   onRestart: () => void,
   count?: number,
-  concept?: string
+  concept?: string,
+  rules?: LessonRule[], // NEW: Accept dynamic rules
+  tips?: string[] // NEW: Accept dynamic tips
 }) {
+  // FIX: Remove hardcoded fallback logic and map dynamic AI-generated rules [23, 24]
+  const displayRules = rules.length > 0 ? rules : [
+    { title: "Reviewing...", description: "We are synthesizing your specific lesson content." }
+  ];
+
+  const displayTips = tips.length > 0 ? tips : [
+    "Standard SVO (Subject-Verb-Object) word order is the clearest for A1 communication and will help you avoid easy point deductions."
+  ];
+
   return (
     <div className="min-h-screen bg-background px-4 py-8">
       <div className="max-w-2xl mx-auto space-y-6">
@@ -28,37 +46,27 @@ export default function LessonView({
           </div>
 
           <div className="space-y-6 text-foreground">
-            {/* Key Concept */}
+            {/* Key Concept - NOW DYNAMIC */}
             <section className="space-y-3">
-              <h3 className="font-bold text-lg">The Three Essential Rules</h3>
+              <h3 className="font-bold text-lg">Key Concepts from Your Session</h3>
               <div className="space-y-3">
-                <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">1. Master Case Government</p>
-                  <p className="text-sm text-muted-foreground">
-                    Transitive verbs like 'видеть' require the Accusative case for direct objects (e.g., 'Я вижу книгу').
-                  </p>
-                </div>
-                <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">2. Adjective-Noun Agreement</p>
-                  <p className="text-sm text-muted-foreground">
-                    Adjectives must match the noun's gender. Feminine nouns like 'книга' require the '-ая' ending.
-                  </p>
-                </div>
-                <div className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                  <p className="font-semibold text-sm mb-1">3. Present Tense Conjugation</p>
-                  <p className="text-sm text-muted-foreground">
-                    Verb endings must match the person. 'Я' (I) requires the '-ю' or '-у' ending for present tense.
-                  </p>
-                </div>
+                {displayRules.map((rule, index) => (
+                  <div key={index} className="bg-primary/5 rounded-lg p-4 border border-primary/20">
+                    <p className="font-semibold text-sm mb-1">{index + 1}. {rule.title}</p>
+                    <p className="text-sm text-muted-foreground">{rule.description}</p>
+                  </div>
+                ))}
               </div>
             </section>
 
-            {/* Practice Tip */}
+            {/* Practice Tip - NOW DYNAMIC */}
             <section className="bg-accent/10 border border-accent/20 rounded-lg p-4 space-y-2">
               <p className="font-semibold text-sm">Exam Readiness Tip</p>
-              <p className="text-sm text-muted-foreground">
-                "Standard SVO (Subject-Verb-Object) word order is the clearest for A1 communication and will help you avoid easy point deductions."
-              </p>
+              {displayTips.map((tip, index) => (
+                <p key={index} className="text-sm text-muted-foreground">
+                  {tip}
+                </p>
+              ))}
             </section>
           </div>
         </div>

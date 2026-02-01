@@ -302,7 +302,7 @@ export const EXAM_SIMULATION = {
   PASSING_THRESHOLD: 60,
   HIGH_SEVERITY_PENALTY: 5,
   MEDIUM_SEVERITY_PENALTY: 3, // New: Medium severity penalty
-  SIMULATION_DURATION_MINUTES: 5,
+  SIMULATION_DURATION_MINUTES: 4,
   ITEM_DISTRIBUTION: {
     GRAMMAR_LEXICON: 70, // Multiple choice items
     WRITING: 1, // Letter writing task
