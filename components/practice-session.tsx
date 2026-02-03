@@ -34,8 +34,8 @@ export default function PracticeSession({
   const [currentIndex, setCurrentIndex] = useState(0)
   // FIX: Dynamically handle the questions from the AI Agent [8, 9]
   const [sessionData, setSessionData] = useState<any>(null)
-  // FIX: Initialize answers array with dynamic length
-  const [answers, setAnswers] = useState<(string | null)[]>([])
+  // FIX: Initialize answers array with dynamic length - Updated for multi-blank [7]
+  const [answers, setAnswers] = useState<(string[] | null)[]>([])
   const [showFeedback, setShowFeedback] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [outcomeMessage, setOutcomeMessage] = useState<string | null>(null)
@@ -76,6 +76,7 @@ export default function PracticeSession({
       // Initialize answers array with the correct length from dynamic data
       if (result?.data?.practice?.items) {
         const itemCount = result.data.practice.items.length;
+        // Initialize with null arrays for each question
         setAnswers(Array(itemCount).fill(null))
         // Initialize validation results array with same length
         setValidationResults(Array(itemCount).fill(false))
@@ -83,6 +84,22 @@ export default function PracticeSession({
     }
     loadPractice()
   }, [userName, threadId])
+
+  // FIX: Access the dynamic Russian items from the AI Agent [13, 14]
+  const currentItems = sessionData?.data?.practice?.items || [];
+  const totalQuestions = currentItems.length || 5;
+  
+  // 2. Initialize based on blank count [7]
+  useEffect(() => {
+    if (currentItems.length > 0 && answers.length === 0) {
+      const initialAnswers = currentItems.map(item => {
+        const blankCount = (item.prompt.match(/___/g) || []).length + 
+                           (item.context?.match(/___/g) || []).length;
+        return Array(blankCount).fill("");
+      });
+      setAnswers(initialAnswers);
+    }
+  }, [currentItems]);
 
   // NEW: Timer Effect for Exam Mode - KEEP ORIGINAL TIMER LOGIC
   useEffect(() => {
@@ -111,38 +128,36 @@ export default function PracticeSession({
     return `${mins}:${secs.toString().padStart(2, '0')}`
   }
 
-  // FIX: Access the dynamic Russian items from the AI Agent [13, 14]
-  const currentItems = sessionData?.data?.practice?.items || [];
-  const totalQuestions = currentItems.length || 5;
-  
-  // Initialize answers and validation results if not already done
-  useEffect(() => {
-    if (currentItems.length > 0 && answers.length === 0) {
-      const itemCount = currentItems.length;
-      setAnswers(Array(itemCount).fill(null))
-      setValidationResults(Array(itemCount).fill(false))
-    }
-  }, [currentItems, answers.length])
-
   const currentQuestion = currentItems && currentItems.length > currentIndex ? currentItems[currentIndex] : null;
   
-  // FIX: 1. Sanitize the isAnswered check - prevent "Cannot read properties of undefined (reading 'trim')"
-  const currentAnswer = answers[currentIndex];
-  const isAnswered = currentAnswer !== null && 
-                     currentAnswer !== undefined && 
-                     String(currentAnswer).trim() !== "";
+  // FIX: Update isAnswered check for multi-blank arrays [7]
+  const currentAnswerArray = answers[currentIndex] || [];
+  const isAnswered = currentAnswerArray.length > 0 && 
+                     currentAnswerArray.every(answer => 
+                       answer !== null && 
+                       answer !== undefined && 
+                       String(answer).trim() !== ""
+                     );
   
-  const answeredCount = answers.filter((a) => a !== null && String(a).trim() !== "").length
+  const answeredCount = answers.filter((a) => 
+    a !== null && 
+    Array.isArray(a) && 
+    a.length > 0 && 
+    a.every(answer => answer !== null && String(answer).trim() !== "")
+  ).length
 
-  const handleAnswer = (text: string) => {
-    const newAnswers = [...answers]
-    newAnswers[currentIndex] = text
-    setAnswers(newAnswers)
-  }
+  // 3. Update answer handler [8]
+  const handleAnswer = (text: string, blankIndex: number) => {
+    const newAnswers = [...answers];
+    const currentQuestionAnswers = [...(newAnswers[currentIndex] || [])];
+    currentQuestionAnswers[blankIndex] = text;
+    newAnswers[currentIndex] = currentQuestionAnswers;
+    setAnswers(newAnswers);
+  };
 
   // FIX: Updated answer submission using backend validation API [8]
   const handleSubmitAnswer = async () => {
-    if (!currentAnswer || !currentQuestion) return;
+    if (!currentAnswerArray || currentAnswerArray.length === 0 || !currentQuestion) return;
 
     try {
       const res = await fetch('/api/practice/validate', {
@@ -151,7 +166,7 @@ export default function PracticeSession({
         body: JSON.stringify({
           userId: userName,
           question: currentQuestion,
-          userAnswer: currentAnswer,
+          userAnswer: currentAnswerArray, // Send array of answers
           threadId: threadId // Maintain Opik thread continuity [9]
         })
       });
@@ -188,9 +203,9 @@ export default function PracticeSession({
 
     // FIX: Use correct route for simulation [12]
     if (isSimulationMode) {
-      const simulationResponses = answers.map((answer, idx) => ({
+      const simulationResponses = answers.map((answerArray, idx) => ({
         item_id: currentItems[idx].id || `item_${idx}`,
-        user_answer: answer || "", // Send raw string for backend morphological grading [9, 11]
+        user_answer: answerArray ? answerArray.join(", ") : "", // Join array for backend
         error_type: currentItems[idx].error_type || currentItems[idx].validation_metadata?.error_type,
         severity: currentItems[idx].severity || "HIGH" 
       }));
@@ -218,6 +233,7 @@ export default function PracticeSession({
       // Standard Practice Mode
       const res = await fetch('/api/practice/generate', {
         method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userId: userName,
           // FIX: Support both formats of focus ID [18]
@@ -232,13 +248,13 @@ export default function PracticeSession({
       if (completionResult.success) {
         setOutcomeMessage(completionResult.data.outcome_message);
         
-        // NEW: Extract lesson content from backend if available
+        // FIX #5: Map ALL currentItems into lessonData without slicing [1]
         const lessonData = {
           concept: sessionData?.data?.focus?.today_focus || "Russian Grammar",
           rules: currentItems.map(item => ({
             title: item.explanation?.split(':')[0] || "Grammar Rule",
             description: item.explanation || "Focus on Russian exam readiness."
-          })).slice(0, 3), // Top 3 rules from the session
+          })), // REMOVED .slice(0, 3) to ensure full continuity
           tips: [
             "Standard SVO word order is clearest for A1 communication",
             "Focus on high-frequency error patterns you encountered"
@@ -387,12 +403,12 @@ export default function PracticeSession({
                   // NEW: Map context from currentItems[currentIndex]
                   context: currentQuestion?.context,
                   text: currentQuestion?.prompt || "Loading...",
-                  blanks: [currentQuestion?.correct_answer || ""],
+                  blanks: currentAnswerArray, // Pass array for blanks
                   // FIX: Pass AI-generated explanation to avoid generic fallback
                   explanation: currentQuestion?.explanation || "Focusing on Russian exam readiness.",
                   hint: currentQuestion?.hint
                 }}
-                answer={currentAnswer}
+                answers={currentAnswerArray} // Pass array to component
                 onAnswer={handleAnswer}
                 onSubmit={handleSubmitAnswer}
                 isAnswered={isAnswered}
@@ -421,12 +437,12 @@ export default function PracticeSession({
                   question={{
                     id: currentIndex,
                     text: currentQuestion?.prompt || "",
-                    blanks: [currentQuestion?.correct_answer || ""],
+                    blanks: currentAnswerArray, // Pass array for blanks
                     // CHANGE THIS: Use AI-generated explanation from validator
                     explanation: validationFeedback?.explanation || currentQuestion?.explanation || "Targeting TORFL A1 alignment.",
                     hint: currentQuestion?.hint
                   }}
-                  userAnswer={currentAnswer!}
+                  userAnswer={currentAnswerArray.join(", ")} // Join array for display
                   isCorrect={validationFeedback?.isCorrect || false}
                   correctAnswer={validationFeedback?.correctAnswer || currentQuestion?.correct_answer || ""}
                   onNext={handleNext}

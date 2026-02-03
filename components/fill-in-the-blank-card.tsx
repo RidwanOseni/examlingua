@@ -11,8 +11,8 @@ interface Question {
 
 export default function FillInTheBlankCard({
   question,
-  answer,
-  onAnswer,
+  answers = [], // Changed to string array [6]
+  onAnswer, // Signature: (text: string, index: number) => void
   onSubmit,
   isAnswered,
   questionNumber,
@@ -20,14 +20,17 @@ export default function FillInTheBlankCard({
   isSimulationMode = false, // NEW: Phase 4 Exam Mode prop
 }: {
   question: Question
-  answer: string | null
-  onAnswer: (text: string) => void
+  answers: string[] // Changed to string array [6]
+  onAnswer: (text: string, index: number) => void // Updated signature
   onSubmit: () => void
   isAnswered: boolean
   questionNumber: number
   totalQuestions: number
   isSimulationMode?: boolean // NEW: Optional prop for backward compatibility
 }) {
+  // Split by placeholder [6]
+  const parts = question.text.split("___")
+
   return (
     <div className="bg-card border border-border rounded-2xl shadow-md p-8 space-y-6 animate-slide-up">
       {/* Question number with Exam Mode indicator */}
@@ -51,32 +54,30 @@ export default function FillInTheBlankCard({
           </div>
         )}
         
-        {/* The actual exercise prompt */}
-        <h2 className="text-xl font-semibold text-foreground leading-relaxed">{question.text}</h2>
+        {/* The actual exercise prompt with dynamic inputs */}
+        <div className="text-xl leading-relaxed bg-muted/30 p-6 rounded-xl border">
+          {parts.map((part, index) => (
+            <span key={index}>
+              {part}
+              {index < parts.length - 1 && (
+                <input
+                  type="text"
+                  value={answers[index] || ""}
+                  onChange={(e) => onAnswer(e.target.value, index)}
+                  className="mx-2 px-2 py-1 w-32 border-b-2 border-primary bg-transparent text-center text-lg"
+                  placeholder="..."
+                  style={isSimulationMode ? {
+                    borderColor: '#ef4444',
+                    backgroundColor: '#fef2f2'
+                  } : undefined}
+                />
+              )}
+            </span>
+          ))}
+        </div>
       </div>
 
-      {/* Input area */}
-      <div className="space-y-3">
-        <label className="block text-sm font-medium text-foreground">Your Answer</label>
-        <input
-          type="text"
-          value={answer || ""}
-          onChange={(e) => onAnswer(e.target.value)}
-          onKeyPress={(e) => {
-            if (e.key === "Enter" && isAnswered) {
-              onSubmit()
-            }
-          }}
-          placeholder={isSimulationMode ? "Type your answer..." : "Type the correct form..."}
-          className="w-full px-4 py-4 rounded-lg border-2 border-border bg-input text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary transition-all text-lg"
-          autoFocus
-          // NEW: Exam mode styling for high-stakes environment
-          style={isSimulationMode ? {
-            borderColor: '#ef4444',
-            backgroundColor: '#fef2f2'
-          } : undefined}
-        />
-      </div>
+      {/* Input area removed - now part of the text above */}
 
       {/* Hint if available - HIDDEN in Exam Mode */}
       {question.hint && !isSimulationMode && (

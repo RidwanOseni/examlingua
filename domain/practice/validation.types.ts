@@ -9,10 +9,28 @@ export interface AcceptableAnswer {
   confidence_weight: number; // 0-1, for partial matches
 }
 
+// Define MorphologicalFeatures interface
+export interface MorphologicalFeatures {
+  case?: 'nomn' | 'gent' | 'datv' | 'accs' | 'ablt' | 'loct';
+  gender?: 'masc' | 'femn' | 'neut';
+  number?: 'sing' | 'plur';
+  aspect?: 'perf' | 'impf';
+  animacy?: 'anim' | 'inan';
+}
+
 export interface ValidationMetadata {
   // Error type from your golden dataset
   error_type: string; // e.g., "CASE_MISMATCH", "VERB_CONJUGATION"
-  severity: Severity; // "HIGH" | "MEDIUM" | "LOW" - FROM YOUR GOLDEN DATASET
+  severity: Severity; // "HIGH" | "MEDIUM" | "LOW" - FROM GOLDEN DATASET
+  
+  // Explicitly allow arrays to support sequential Gold narratives
+  expected_features: MorphologicalFeatures | MorphologicalFeatures[]; 
+  
+  // Maintain for Bronze/Silver items (single-blank)
+  acceptable_answers?: AcceptableAnswer[]; 
+  
+  // ADD THIS: For Gold Tier sequential narratives (multi-blank)
+  acceptable_answers_by_blank?: AcceptableAnswer[][]; 
   
   // Category from your golden dataset
   category?: 'Pronouns' | 'Word Order' | 'Adjective Agreement' | 
@@ -23,23 +41,11 @@ export interface ValidationMetadata {
   exam_format?: string; // e.g., "Writing Prompt Hobbies" - FROM YOUR GOLDEN DATASET
   common_error?: string; // e.g., "Preposition 'под' with wrong case" - FROM YOUR GOLDEN DATASET
   
-  // Acceptable answers (MUST include multiple types)
-  acceptable_answers: AcceptableAnswer[];
-  
-  // Expected morphological features
-  expected_features: {
-    case?: 'nomn' | 'gent' | 'datv' | 'accs' | 'ablt' | 'loct';
-    gender?: 'masc' | 'femn' | 'neut';
-    number?: 'sing' | 'plur';
-    aspect?: 'perf' | 'impf';
-    animacy?: 'anim' | 'inan';
-  };
-  
   // For fill_blank specific
   blank_position?: {
     start: number;
     end: number;
-    tested_word_index: number;
+    tested_word_index: number; // For multi-blank, this becomes a reference for the first blank
   };
   
   // For your golden dataset's additional fields
@@ -98,6 +104,14 @@ export const AcceptableAnswerSchema = z.object({
   confidence_weight: z.number().min(0).max(1)
 });
 
+export const MorphologicalFeaturesSchema = z.object({
+  case: z.enum(['nomn', 'gent', 'datv', 'accs', 'ablt', 'loct']).optional(),
+  gender: z.enum(['masc', 'femn', 'neut']).optional(),
+  number: z.enum(['sing', 'plur']).optional(),
+  aspect: z.enum(['perf', 'impf']).optional(),
+  animacy: z.enum(['anim', 'inan']).optional()
+});
+
 export const ValidationMetadataSchema = z.object({
   error_type: z.string(),
   severity: z.enum(['HIGH', 'MEDIUM', 'LOW']),
@@ -105,14 +119,19 @@ export const ValidationMetadataSchema = z.object({
   aspect_context: z.enum(['Habitual', 'Duration', 'One-time', 'Regular', 'Specific']).optional(),
   exam_format: z.string().optional(),
   common_error: z.string().optional(),
-  acceptable_answers: z.array(AcceptableAnswerSchema).min(1),
-  expected_features: z.object({
-    case: z.enum(['nomn', 'gent', 'datv', 'accs', 'ablt', 'loct']).optional(),
-    gender: z.enum(['masc', 'femn', 'neut']).optional(),
-    number: z.enum(['sing', 'plur']).optional(),
-    aspect: z.enum(['perf', 'impf']).optional(),
-    animacy: z.enum(['anim', 'inan']).optional()
-  }),
+  
+  // Support both single and array expected features
+  expected_features: z.union([
+    MorphologicalFeaturesSchema,
+    z.array(MorphologicalFeaturesSchema)
+  ]),
+  
+  // Optional single-blank acceptable answers (for Bronze/Silver)
+  acceptable_answers: z.array(AcceptableAnswerSchema).optional(),
+  
+  // Optional multi-blank acceptable answers (for Gold Tier)
+  acceptable_answers_by_blank: z.array(z.array(AcceptableAnswerSchema)).optional(),
+  
   blank_position: z.object({
     start: z.number(),
     end: z.number(),

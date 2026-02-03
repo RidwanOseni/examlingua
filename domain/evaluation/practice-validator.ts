@@ -30,7 +30,7 @@ export interface ValidationResult {
 export class PracticeValidator {
   
   async validate(
-    userAnswer: string,
+    userAnswer: string | string[],
     item: PracticeItem,
     userId: string,
     threadId?: string,
@@ -44,24 +44,29 @@ export class PracticeValidator {
         user_id: userId,
         question_type: item.practice_type,
         error_type: item.validation_metadata?.error_type,
-        has_validation_metadata: !!item.validation_metadata
+        has_validation_metadata: !!item.validation_metadata,
+        thread_id: threadId
       }
     });
 
     try {
-      const normalizedUser = this.normalizeAnswer(userAnswer);
+      // Handle both single and array answers
+      const answers = Array.isArray(userAnswer) ? userAnswer : [userAnswer];
+      const normalizedUser = answers.map(ans => this.normalizeAnswer(ans));
       
-      // 1. FAST PATH: Check acceptable answers
+      // 1. FAST PATH: Check acceptable answers for both single and multi-blank
       const exactMatchResult = this.checkAcceptableAnswers(normalizedUser, item);
       if (exactMatchResult.isCorrect) {
         validationSpan?.update({
           output: {
             validation_method: "exact_match",
             is_correct: true,
-            confidence: 1.0,
+            confidence: exactMatchResult.confidence,
             match_type: exactMatchResult.matchType,
             severity_assignment: "CORRECT",
-            structured_output_compliance: "VALID"
+            structured_output_compliance: "VALID",
+            answer_count: answers.length,
+            multi_blank: answers.length > 1
           }
         });
         validationSpan?.end();
@@ -88,7 +93,9 @@ export class PracticeValidator {
           morphological_insights: morphResult.morphological_insights,
           cognitive_load: this.calculateCognitiveLoad(item, morphResult),
           pedagogical_clarity: this.calculatePedagogicalClarity(item, morphResult),
-          exam_alignment: this.calculateExamAlignment(item)
+          exam_alignment: this.calculateExamAlignment(item),
+          answer_count: answers.length,
+          multi_blank: answers.length > 1
         }
       });
 
@@ -107,26 +114,44 @@ export class PracticeValidator {
       });
       validationSpan?.end();
       
-      return this.createFallbackResult(userAnswer, item);
+      return this.createFallbackResult(
+        Array.isArray(userAnswer) ? userAnswer.join(', ') : userAnswer, 
+        item
+      );
     }
   }
 
   private checkAcceptableAnswers(
+    normalizedUserAnswers: string[],
+    item: PracticeItem
+  ): ValidationResult & { matchType: string } {
+    const metadata = item.validation_metadata;
+    
+    // For multi-blank answers, check acceptable_answers_by_blank first
+    if (normalizedUserAnswers.length > 1 && metadata?.acceptable_answers_by_blank?.length) {
+      return this.checkMultiBlankAcceptableAnswers(normalizedUserAnswers, item);
+    }
+    
+    // For single answers, use the standard acceptable_answers
+    if (normalizedUserAnswers.length === 1 && metadata?.acceptable_answers?.length) {
+      return this.checkSingleAcceptableAnswers(normalizedUserAnswers[0], item);
+    }
+
+    return {
+      isCorrect: false,
+      confidence: 0,
+      explanation: item.explanation,
+      matchType: "no_acceptable_answers"
+    };
+  }
+
+  private checkSingleAcceptableAnswers(
     normalizedUser: string,
     item: PracticeItem
   ): ValidationResult & { matchType: string } {
     
-    if (!item.validation_metadata?.acceptable_answers?.length) {
-      return {
-        isCorrect: false,
-        confidence: 0,
-        explanation: item.explanation,
-        matchType: "no_acceptable_answers"
-      };
-    }
-
     // Check all acceptable answer types
-    for (const acceptable of item.validation_metadata.acceptable_answers) {
+    for (const acceptable of item.validation_metadata!.acceptable_answers!) {
       const normalizedAcceptable = this.normalizeAnswer(acceptable.value);
       
       // Exact match
@@ -175,8 +200,95 @@ export class PracticeValidator {
     };
   }
 
+  private checkMultiBlankAcceptableAnswers(
+    normalizedUserAnswers: string[],
+    item: PracticeItem
+  ): ValidationResult & { matchType: string } {
+    const metadata = item.validation_metadata;
+    const acceptableAnswersByBlank = metadata!.acceptable_answers_by_blank!;
+    
+    // Ensure we have enough acceptable answer sets for each blank
+    if (acceptableAnswersByBlank.length < normalizedUserAnswers.length) {
+      return {
+        isCorrect: false,
+        confidence: 0,
+        explanation: item.explanation,
+        matchType: "insufficient_acceptable_answers"
+      };
+    }
+
+    let allCorrect = true;
+    let totalConfidence = 0;
+    const matchTypes: string[] = [];
+
+    // Check each blank against its corresponding acceptable answers
+    for (let i = 0; i < normalizedUserAnswers.length; i++) {
+      const normalizedUser = normalizedUserAnswers[i];
+      const acceptableAnswers = acceptableAnswersByBlank[i];
+      let blankCorrect = false;
+      let blankConfidence = 0;
+      let blankMatchType = "no_match";
+
+      for (const acceptable of acceptableAnswers) {
+        const normalizedAcceptable = this.normalizeAnswer(acceptable.value);
+        
+        // Exact match
+        if (normalizedUser === normalizedAcceptable) {
+          blankCorrect = true;
+          blankConfidence = acceptable.confidence_weight || 1.0;
+          blankMatchType = acceptable.type;
+          break;
+        }
+        
+        // For ending_only matches
+        if (acceptable.type === 'ending_only') {
+          const userEnding = normalizedUser.slice(-acceptable.value.length);
+          if (userEnding === normalizedAcceptable) {
+            blankCorrect = true;
+            blankConfidence = acceptable.confidence_weight || 0.9;
+            blankMatchType = "ending_match";
+            break;
+          }
+        }
+      }
+
+      if (!blankCorrect) {
+        allCorrect = false;
+      }
+      
+      totalConfidence += blankConfidence;
+      matchTypes.push(blankMatchType);
+    }
+
+    const averageConfidence = totalConfidence / normalizedUserAnswers.length;
+
+    if (allCorrect) {
+      return {
+        isCorrect: true,
+        confidence: averageConfidence,
+        explanation: `Excellent! All ${normalizedUserAnswers.length} blanks are correct. ${item.explanation}`,
+        matchType: matchTypes.join(","),
+        opik_feedback: {
+          severity_assignment: "CORRECT",
+          structured_output_compliance: "VALID",
+          cognitive_load: normalizedUserAnswers.length, // More blanks = higher load
+          pedagogical_clarity: 5,
+          exam_alignment: 5,
+          hallucination: averageConfidence < 0.7 ? "YES" : "NO"
+        }
+      };
+    }
+
+    return {
+      isCorrect: false,
+      confidence: averageConfidence,
+      explanation: item.explanation,
+      matchType: matchTypes.join(",")
+    };
+  }
+
   private async validateWithMorphology(
-    userAnswer: string,
+    userAnswers: string[],
     item: PracticeItem,
     userId: string,
     threadId?: string,
@@ -188,13 +300,16 @@ export class PracticeValidator {
       type: "tool",
       input: {
         practice_type: item.practice_type,
-        has_expected_features: !!item.validation_metadata?.expected_features
+        has_expected_features: !!item.validation_metadata?.expected_features,
+        answer_count: userAnswers.length,
+        thread_id: threadId,
+        has_multi_blank_answers: userAnswers.length > 1
       }
     });
 
     try {
       // 1. Reconstruct phrase for analysis based on question type
-      const testPhrase = this.reconstructPhraseForAnalysis(userAnswer, item);
+      const testPhrase = this.reconstructPhraseForAnalysis(userAnswers, item);
       
       // 2. Use your existing morph_analyzer.py
       const analysis = await analyzeMorphology(
@@ -203,8 +318,13 @@ export class PracticeValidator {
         threadId
       );
 
-      // 3. Find the target word in analysis
-      const targetWord = this.findTargetWordInAnalysis(userAnswer, analysis, item);
+      // For multiple blanks, we need to validate each answer
+      if (userAnswers.length > 1) {
+        return this.validateMultipleAnswers(userAnswers, analysis, item, morphSpan);
+      }
+
+      // 3. Find the target word in analysis (single answer case)
+      const targetWord = this.findTargetWordInAnalysis(userAnswers[0], analysis, item);
       
       if (!targetWord) {
         morphSpan?.update({
@@ -218,7 +338,7 @@ export class PracticeValidator {
         return {
           isCorrect: false,
           confidence: 0.3,
-          explanation: this.generateNotFoundExplanation(userAnswer, item)
+          explanation: this.generateNotFoundExplanation(userAnswers[0], item)
         };
       }
 
@@ -303,59 +423,127 @@ export class PracticeValidator {
     }
   }
 
-  private reconstructPhraseForAnalysis(userAnswer: string, item: PracticeItem): string {
-    // Check if this is a Gold Tier narrative (has multiple blanks in context)
-    const isGoldNarrative = item.context?.includes('___') && 
-                           item.validation_metadata?.category === 'narrative';
-    
-    if (isGoldNarrative) {
-      // For Gold Tier: reconstruct the entire narrative with user answer
-      const narrativeWithAnswer = item.context.replace('___', userAnswer);
-      return `${narrativeWithAnswer} ${item.prompt || ''}`.trim();
+  private reconstructPhraseForAnalysis(userAnswers: string | string[], item: PracticeItem): string {
+    const answers = Array.isArray(userAnswers) ? userAnswers : [userAnswers];
+    let reconstructedText = item.context?.includes('___') ? item.context : item.prompt;
+
+    // Replace each placeholder with the corresponding answer sequentially
+    answers.forEach((answer) => {
+      reconstructedText = reconstructedText.replace('___', answer);
+    });
+
+    reconstructedText = reconstructedText.replace(/___/g, '').trim();
+
+    if (item.context?.includes('___')) {
+      return `${reconstructedText} ${item.prompt || ''}`.trim();
     }
-    
-    // Original logic for Bronze/Silver Tiers
-    switch (item.practice_type) {
-      case 'fill_blank':
-        if (item.prompt.includes('___')) {
-          return item.prompt.replace('___', userAnswer);
-        }
-        if (item.context && item.prompt) {
-          return `${item.context} ${item.prompt.replace('___', userAnswer)}`;
-        }
-        return userAnswer;
-  
-      case 'sentence_correction':
-      case 'rewrite':
-        return userAnswer;
-  
-      case 'dialogue_completion':
-        return item.context 
-          ? `${item.context}\n${userAnswer}`
-          : userAnswer;
-  
-      case 'paragraph_correction':
-        return userAnswer;
-  
-      case 'multiple_choice':
-        if (item.options && Array.isArray(item.options)) {
-          const index = parseInt(userAnswer);
-          if (!isNaN(index) && index >= 0 && index < item.options.length) {
-            return item.options[index];
-          }
-        }
-        return userAnswer;
-  
-      default:
-        return `${item.context || ''} ${userAnswer}`.trim();
-    }
+    return reconstructedText;
   }
-  
-  // Add this new method to detect Gold Tier narratives:
-  private isGoldTierNarrative(item: PracticeItem): boolean {
-    return item.validation_metadata?.category === 'narrative' && 
-           item.context?.includes('___') && 
-           item.validation_metadata?.question_type === 'narrative_word_bank';
+
+  private async validateMultipleAnswers(
+    userAnswers: string[],
+    analysis: any[],
+    item: PracticeItem,
+    morphSpan?: any
+  ): Promise<ValidationResult> {
+    const metadata = item.validation_metadata;
+    
+    // 1. Ensure expected_features is handled as an array matching the blanks [3]
+    const expectedFeaturesArray = Array.isArray(metadata?.expected_features)
+      ? metadata.expected_features
+      : [metadata?.expected_features];
+
+    if (!expectedFeaturesArray.length || !expectedFeaturesArray) {
+      morphSpan?.update({
+        output: {
+          error: "missing_validation_metadata_for_multi_blank",
+          is_correct: false,
+          structured_output_compliance: "INVALID"
+        }
+      });
+      morphSpan?.end();
+      
+      return {
+        isCorrect: false,
+        confidence: 0.3,
+        explanation: "Pedagogical Error: Missing validation metadata for multi-blank item.",
+        opik_feedback: {
+          severity_assignment: "HIGH",
+          error_type_detected: metadata?.error_type,
+          structured_output_compliance: "INVALID",
+          pedagogical_clarity: 1,
+          exam_alignment: 1,
+          hallucination: "YES"
+        }
+      };
+    }
+
+    const individualResults: { isCorrect: boolean; confidence: number; explanation: string }[] = [];
+
+    // 2. Sequentially validate each user answer against its corresponding feature set [4]
+    for (let i = 0; i < userAnswers.length; i++) {
+      const currentAnswer = userAnswers[i];
+      // Fallback to first feature set if array is shorter than blank count
+      const currentExpected = expectedFeaturesArray[i] || expectedFeaturesArray[0]; 
+
+      const targetWord = this.findTargetWordInAnalysis(currentAnswer, analysis, item);
+
+      if (!targetWord) {
+        individualResults.push({
+          isCorrect: false,
+          confidence: 0.3,
+          explanation: `Blank ${i + 1}: Word "${currentAnswer}" could not be analyzed in context.`
+        });
+        continue;
+      }
+
+      const validation = this.validateMorphologicalFeatures(targetWord, currentExpected, item);
+      
+      individualResults.push({
+        isCorrect: validation.isCorrect,
+        confidence: validation.confidence,
+        explanation: validation.isCorrect
+          ? `Blank ${i + 1} is correct.`
+          : `Blank ${i + 1}: ${this.generateMorphologicalErrorExplanation(targetWord, currentExpected, item)}`
+      });
+    }
+
+    // 3. Aggregate results: Total success requires ALL blanks to be correct [3, 5]
+    const allCorrect = individualResults.every(res => res.isCorrect);
+    const totalConfidence = individualResults.reduce((sum, res) => sum + res.confidence, 0) / individualResults.length;
+    const combinedExplanation = individualResults.map(res => res.explanation).join("\n");
+
+    const result = {
+      isCorrect: allCorrect,
+      confidence: totalConfidence,
+      explanation: allCorrect ? `Excellent! All parts of the narrative are correct. ${item.explanation}` : combinedExplanation,
+      opik_feedback: {
+        severity_assignment: allCorrect ? "CORRECT" : "HIGH",
+        error_type_detected: metadata?.error_type,
+        structured_output_compliance: "VALID",
+        pedagogical_clarity: 5, // High clarity due to per-blank breakdown
+        exam_alignment: 5,      // Critical for Gold Tier rigor
+        hallucination: totalConfidence < 0.7 ? "YES" : "NO",
+        cognitive_load: this.calculateCognitiveLoadFromMultipleBlanks(userAnswers.length, individualResults)
+      }
+    };
+
+    morphSpan?.update({
+      output: {
+        multi_blank_validation: "complete",
+        is_correct: result.isCorrect,
+        confidence: result.confidence,
+        blank_count: userAnswers.length,
+        correct_blanks: individualResults.filter(res => res.isCorrect).length,
+        total_blanks: userAnswers.length,
+        severity_assignment: result.opik_feedback?.severity_assignment,
+        error_type_detected: result.opik_feedback?.error_type_detected,
+        structured_output_compliance: result.opik_feedback?.structured_output_compliance
+      }
+    });
+    morphSpan?.end();
+
+    return result;
   }
 
   private findTargetWordInAnalysis(
@@ -447,6 +635,12 @@ export class PracticeValidator {
     };
   }
 
+  // MODIFICATION: Safe mapping helper to prevent "undefined" leaks [17, 18]
+  private getReadableTag(tag: string | null | undefined, map: Record<string, string>): string {
+    if (!tag) return "неизвестный";
+    return map[tag] || tag; // Fallback to raw tag if human-readable name is missing
+  }
+
   private generateMorphologicalExplanation(
     targetWord: any,
     expectedFeatures: any,
@@ -475,9 +669,10 @@ export class PracticeValidator {
       'plur': 'множественное'
     };
 
-    const caseName = caseNames[bestParse.case] || bestParse.case;
-    const genderName = genderNames[bestParse.gender] || bestParse.gender;
-    const numberName = numberNames[bestParse.number] || bestParse.number;
+    // FIX: Using safe mapper to prevent undefined leaks
+    const caseName = this.getReadableTag(bestParse.case, caseNames);
+    const genderName = this.getReadableTag(bestParse.gender, genderNames);
+    const numberName = this.getReadableTag(bestParse.number, numberNames);
 
     // Generate specific ending explanation
     let endingExplanation = '';
@@ -517,11 +712,17 @@ export class PracticeValidator {
     const errors: string[] = [];
 
     if (expectedFeatures.case && bestParse.case !== expectedFeatures.case) {
-      errors.push(`ожидался ${caseNames[expectedFeatures.case]} падеж, но использован ${caseNames[bestParse.case] || bestParse.case}`);
+      // FIX: Using the safe mapper instead of direct lookup [19, 20]
+      const expected = this.getReadableTag(expectedFeatures.case, caseNames);
+      const actual = this.getReadableTag(bestParse.case, caseNames);
+      errors.push(`ожидался ${expected} падеж, но использован ${actual}`);
     }
 
     if (expectedFeatures.gender && bestParse.gender !== expectedFeatures.gender) {
-      errors.push(`ожидался ${genderNames[expectedFeatures.gender]} род, но использован ${genderNames[bestParse.gender] || bestParse.gender}`);
+      // FIX: Using the safe mapper instead of direct lookup
+      const expected = this.getReadableTag(expectedFeatures.gender, genderNames);
+      const actual = this.getReadableTag(bestParse.gender, genderNames);
+      errors.push(`ожидался ${expected} род, но использован ${actual}`);
     }
 
     if (expectedFeatures.number && bestParse.number !== expectedFeatures.number) {
@@ -637,7 +838,8 @@ export class PracticeValidator {
       'loct': 'предложный'
     };
     
-    const caseName = caseNames[item.validation_metadata?.expected_features?.case || ''] || 'правильный';
+    // FIX: Using safe mapper
+    const caseName = this.getReadableTag(item.validation_metadata?.expected_features?.case, caseNames) || 'правильный';
     
     return `Правильно! Окончание "${correctEnding}" показывает ${caseName} падеж. ${item.explanation}`;
   }
@@ -669,6 +871,17 @@ export class PracticeValidator {
     ].filter(Boolean).length;
     
     return Math.min(5, Math.max(1, featureCount));
+  }
+
+  private calculateCognitiveLoadFromMultipleBlanks(
+    blankCount: number,
+    individualResults: { isCorrect: boolean; confidence: number; explanation: string }[]
+  ): number {
+    // Multi-blank questions are inherently more cognitively demanding
+    const baseLoad = Math.min(5, Math.max(1, blankCount));
+    const errorCount = individualResults.filter(res => !res.isCorrect).length;
+    
+    return Math.min(5, baseLoad + errorCount);
   }
 
   private calculatePedagogicalClarityFromExplanation(explanation: string): number {

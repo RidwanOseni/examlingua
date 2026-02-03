@@ -1,5 +1,7 @@
 "use client"
 
+import { ScrollArea } from "@/components/ui/scroll-area" // Professional addition
+
 interface LessonRule {
   title: string;
   description: string;
@@ -49,14 +51,18 @@ export default function LessonView({
             {/* Key Concept - NOW DYNAMIC */}
             <section className="space-y-3">
               <h3 className="font-bold text-lg">Key Concepts from Your Session</h3>
-              <div className="space-y-3">
-                {displayRules.map((rule, index) => (
-                  <div key={index} className="bg-primary/5 rounded-lg p-4 border border-primary/20">
-                    <p className="font-semibold text-sm mb-1">{index + 1}. {rule.title}</p>
-                    <p className="text-sm text-muted-foreground">{rule.description}</p>
-                  </div>
-                ))}
-              </div>
+              
+              {/* FIX #5: Added ScrollArea to handle continuity of 5-10 rules [1] */}
+              <ScrollArea className="h-[350px] pr-4">
+                <div className="space-y-3">
+                  {displayRules.map((rule, index) => (
+                    <div key={index} className="bg-primary/5 rounded-lg p-4 border border-primary/20">
+                      <p className="font-semibold text-sm mb-1">{index + 1}. {rule.title}</p>
+                      <p className="text-sm text-muted-foreground">{rule.description}</p>
+                    </div>
+                  ))}
+                </div>
+              </ScrollArea>
             </section>
 
             {/* Practice Tip - NOW DYNAMIC */}

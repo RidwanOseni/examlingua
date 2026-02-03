@@ -36,7 +36,11 @@ const ValidationRequestSchema = z.object({
       })).optional()
     }).optional()
   }),
-  userAnswer: z.string().min(1, "User answer is required"),
+  // MODIFICATION: Support multi-blank arrays [15, 16]
+  userAnswer: z.union([
+    z.string().min(1, "User answer is required"),
+    z.array(z.string().min(1, "Each answer in array must not be empty"))
+  ]),
   threadId: z.string().optional()
 });
 
@@ -95,16 +99,16 @@ export async function POST(req: NextRequest) {
           confidence: result.confidence,
           pedagogical_explanation: result.explanation,
           // ADD: Opik Feedback Mapping fields
-          severity_assignment: result.severity_assignment || "CORRECT", // FIX: Opik field
-          error_type_detected: question.validation_metadata?.error_type || result.error_type_detected || "CASE_MISMATCH", // FIX: Unified error taxonomy
-          structured_output_compliance: result.isCorrect ? "VALID" : "INVALID", // FIX: Opik field
-          hallucination: result.hallucination || "NO", // FIX: Opik field
-          cognitive_load: result.cognitive_load || 3, // FIX: Opik field (1-5)
-          pedagogical_clarity: result.pedagogical_clarity || 4, // FIX: Opik field (1-5)
-          exam_alignment: result.exam_alignment || 5, // FIX: Opik field (1-5)
+          severity_assignment: result.opik_feedback?.severity_assignment || "CORRECT", // FIX: Opik field
+          error_type_detected: question.validation_metadata?.error_type || result.opik_feedback?.error_type_detected || "CASE_MISMATCH", // FIX: Unified error taxonomy
+          structured_output_compliance: result.opik_feedback?.structured_output_compliance || "VALID", // FIX: Opik field
+          hallucination: result.opik_feedback?.hallucination || "NO", // FIX: Opik field
+          cognitive_load: result.opik_feedback?.cognitive_load || 3, // FIX: Opik field (1-5)
+          pedagogical_clarity: result.opik_feedback?.pedagogical_clarity || 4, // FIX: Opik field (1-5)
+          exam_alignment: result.opik_feedback?.exam_alignment || 5, // FIX: Opik field (1-5)
           validation_metadata: question.validation_metadata, // FIX: Unified data model
-          morphological_analysis: result.morphological_analysis || undefined, // FIX: Type alignment (undefined not null)
-          performance_impact: result.performance_impact || undefined // FIX: Type alignment (undefined not null)
+          answer_type: Array.isArray(userAnswer) ? "multi_blank_array" : "single_string", // FIX: Track answer format
+          answer_count: Array.isArray(userAnswer) ? userAnswer.length : 1 // FIX: Count for multi-blank
         }
       });
 
@@ -120,10 +124,12 @@ export async function POST(req: NextRequest) {
         isCorrect: result.isCorrect,
         confidence: result.confidence || undefined, // FIX: undefined not null
         explanation: result.explanation || undefined, // FIX: AI-generated morphological justification [5]
-        severity_assignment: result.severity_assignment || undefined,
-        error_type_detected: result.error_type_detected || undefined,
-        pedagogical_clarity: result.pedagogical_clarity || undefined,
-        exam_alignment: result.exam_alignment || undefined,
+        severity_assignment: result.opik_feedback?.severity_assignment || undefined,
+        error_type_detected: result.opik_feedback?.error_type_detected || undefined,
+        pedagogical_clarity: result.opik_feedback?.pedagogical_clarity || undefined,
+        exam_alignment: result.opik_feedback?.exam_alignment || undefined,
+        cognitive_load: result.opik_feedback?.cognitive_load || undefined,
+        hallucination: result.opik_feedback?.hallucination || undefined,
         // FIX: Provide the specific scorable answer string here so the frontend doesn't calculate it [4]
         correctAnswerDisplay: displayAnswer || undefined
       };
@@ -140,6 +146,8 @@ export async function POST(req: NextRequest) {
           exam_level: "A1",
           validation_method: "morphological_analysis",
           unified_error_taxonomy_applied: true,
+          answer_format: Array.isArray(userAnswer) ? "multi_blank_array" : "single_string",
+          answer_count: Array.isArray(userAnswer) ? userAnswer.length : 1,
           display_logic: "server_prioritized_ending" // Log the pedagogical rule applied
         }
       });
